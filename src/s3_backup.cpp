@@ -8,11 +8,14 @@
 #include "abr_backup_format.h"
 #include "backup_core.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
+#include <iterator>
 
 #include <aws/core/auth/AWSCredentialsProviderChain.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
+#include <aws/core/http/HttpResponse.h>
 #include <aws/core/http/HttpTypes.h>
 #include <aws/s3/model/GetObjectRequest.h>
 #include <aws/s3/model/ListObjectsV2Request.h>
@@ -31,6 +34,15 @@
 #include <aws/s3/model/AbortMultipartUploadRequest.h>
 #include <aws/s3/model/ListMultipartUploadsRequest.h>
 #include <aws/core/utils/stream/PreallocatedStreamBuf.h>
+
+namespace
+{
+    // Long enough for TCP to send a lost SYN again after 1 and 3 s. With the SDK's three attempts, an endpoint that
+    // does not answer still fails within the 30 s callers give a listing.
+    constexpr long kS3ConnectTimeoutMs = 5000;
+    // How long a request may go without data before it is tried again.
+    constexpr long kS3RequestTimeoutMs = 30000;
+}
 
 namespace Abr
 {
@@ -164,6 +176,11 @@ bool Abr::S3BackupManager::initialize(const Abr::BackupManagerParams& params)
     }
 
     config.verifySSL = m_params.m_verifyTls;
+
+    // The SDK gives up on a connection after 1 s, before TCP sends a lost SYN again, so one dropped packet failed
+    // an attempt, and a stall of a few seconds failed all three the SDK makes.
+    config.connectTimeoutMs = kS3ConnectTimeoutMs;
+    config.requestTimeoutMs = kS3RequestTimeoutMs;
 
     std::shared_ptr<Aws::Auth::AWSCredentialsProvider> credentialsProvider;
 
@@ -538,6 +555,15 @@ bool Abr::S3BackupManager::ensureBucket()
         return true;
     }
 
+    // No answer at all says nothing about the bucket, so it is not created then: the reason is the network, and
+    // the attempt to create it would only fail the same way and hide that.
+    if (headOutcome.GetError().GetResponseCode() == Aws::Http::HttpResponseCode::REQUEST_NOT_MADE) {
+        std::cerr << "S3 bucket '" << m_folder << "' is not accessible"
+                  << (m_params.m_serverUrl.empty() ? "" : (" at endpoint " + m_params.m_serverUrl))
+                  << ": " << headOutcome.GetError().GetMessage() << std::endl;
+        return false;
+    }
+
     if (!m_params.m_createFolderIfMissing) {
         std::cerr << "S3 bucket '" << m_folder << "' is not accessible"
                   << (m_params.m_serverUrl.empty() ? "" : (" at endpoint " + m_params.m_serverUrl))
@@ -709,10 +735,8 @@ bool Abr::S3BackupManager::loadMetaData(const std::string &path, const std::stri
     request.SetBucket(getFolder());
     request.SetKey(fullPath);
     
-    request.SetResponseStreamFactory([&metaData]() {
-        return Aws::New<Aws::IOStream>("GetObjectResponseStream", metaData.rdbuf());
-    });
-
+    // The SDK's own response stream, new for each of its attempts, so that an attempt that failed midway leaves
+    // nothing behind in metaData.
     auto outcome = m_s3_client->GetObject(request);
 
     if (!outcome.IsSuccess()) {
@@ -720,6 +744,13 @@ bool Abr::S3BackupManager::loadMetaData(const std::string &path, const std::stri
         return false;
     }
 
+    auto& body = outcome.GetResult().GetBody();
+    const auto written = std::copy(std::istreambuf_iterator<char>(body), std::istreambuf_iterator<char>(),
+                                   std::ostreambuf_iterator<char>(metaData));
+    if (written.failed()) {
+        std::cerr << "Error: failed to write the metadata of '" << fullPath << "'" << std::endl;
+        return false;
+    }
     return true;
 }
 
@@ -1239,7 +1270,12 @@ bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uin
     std::string range = "bytes=" + std::to_string(offset) + "-" + std::to_string(offset + dataLength - 1);
     request.SetRange(range);
 
+    // Each of the SDK's attempts writes from the start of the buffer, also after one that failed midway, and an
+    // error body is read from where it was written. PreallocatedStreamBuf moves a position only when asked for that
+    // one alone.
     request.SetResponseStreamFactory([&streambuf]() {
+        streambuf.pubseekpos(0, std::ios_base::out);
+        streambuf.pubseekpos(0, std::ios_base::in);
         return Aws::New<Aws::IOStream>("", &streambuf);
     });
 
