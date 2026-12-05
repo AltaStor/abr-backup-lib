@@ -19,29 +19,29 @@ namespace Abr
     const uint32_t INDEX_FILE_RECORD_SIZE = 32;
     const uint32_t INDEX_FILE_MAX_FILES = 256;
     
+    // Records are written to storage byte for byte, so every field starts out zeroed, the reserved bytes included.
     struct IndexRecord
     {
-        IndexRecord() 
-        {}
-        
+        IndexRecord() = default;
+
         IndexRecord(uint64_t offset, uint32_t length)
             : orig_offset(offset)
             , orig_length(length)
         {}
 
-        uint64_t chunk_offset; // offset of the chunk in data file
+        uint64_t chunk_offset = 0; // offset of the chunk in data file
 
-        uint32_t chunk_length; // length of the chunk in data file
+        uint32_t chunk_length = 0; // length of the chunk in data file
 
         uint32_t chunk_crc32c = 0; // crc32c of the chunk in data file
 
-        uint64_t orig_offset; // offset of the data in the original image
+        uint64_t orig_offset = 0; // offset of the data in the original image
 
-        uint32_t orig_length; // length of the data in the original image
+        uint32_t orig_length = 0; // length of the data in the original image
 
         uint8_t file_id = 0; // data file index
 
-        uint8_t reserved[3]; // must be zeroed
+        uint8_t reserved[3] = {}; // must be zeroed
     };
 
     struct IndexHeader {

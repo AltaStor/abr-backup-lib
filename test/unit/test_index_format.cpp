@@ -12,6 +12,8 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstring>
+#include <new>
 
 #include "abr_backup_format.h"
 
@@ -63,6 +65,7 @@ TEST(IndexFormat, RecordFieldsAreAtTheirFormatOffsets)
     EXPECT_EQ(offsetof(IndexRecord, orig_offset), 16u);
     EXPECT_EQ(offsetof(IndexRecord, orig_length), 24u);
     EXPECT_EQ(offsetof(IndexRecord, file_id), 28u);
+    EXPECT_EQ(offsetof(IndexRecord, reserved), 29u);
 }
 
 TEST(IndexFormat, DataFileNamesFillTheRestOfTheHeader)
@@ -91,8 +94,31 @@ TEST(IndexFormat, RecordConstructorSetsTheOriginalExtent)
     EXPECT_EQ(record.orig_offset, 0x4000u);
     EXPECT_EQ(record.orig_length, 0x1000u);
 
-    // The chunk position is filled in by the writer, only the checksum and the
-    // file id have to start out defined.
+    // The writer fills in the chunk later; until then it is zero.
+    EXPECT_EQ(record.chunk_offset, 0u);
+    EXPECT_EQ(record.chunk_length, 0u);
     EXPECT_EQ(record.chunk_crc32c, 0u);
     EXPECT_EQ(record.file_id, 0u);
+}
+
+TEST(IndexFormat, RecordsLeaveNothingOfTheMemoryTheyAreBuiltIn)
+{
+    // A record is written with its reserved bytes, so whatever the memory under
+    // it held before must not survive into the index file. The memory is filled
+    // with a pattern first, so the check holds in every build, not only where the
+    // stack happens to be clean.
+    alignas(IndexRecord) unsigned char memory[sizeof(IndexRecord)];
+
+    std::memset(memory, 0xA5, sizeof(memory));
+    const auto *extent = new (memory) IndexRecord(0x4000, 0x1000);
+    EXPECT_EQ(extent->chunk_offset, 0u);
+    EXPECT_EQ(extent->chunk_length, 0u);
+    EXPECT_EQ(extent->reserved[0], 0u);
+    EXPECT_EQ(extent->reserved[1], 0u);
+    EXPECT_EQ(extent->reserved[2], 0u);
+
+    std::memset(memory, 0xA5, sizeof(memory));
+    const auto *empty = new (memory) IndexRecord;
+    const unsigned char zeros[sizeof(IndexRecord)] = {};
+    EXPECT_EQ(std::memcmp(empty, zeros, sizeof(IndexRecord)), 0) << "a default record is all zeros";
 }
