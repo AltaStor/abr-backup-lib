@@ -59,6 +59,9 @@ The public interface lives in [inc/abr_backup.h](inc/abr_backup.h):
   `IBackupManager`; `mode` is `"file"` ([inc/file_backup.h](inc/file_backup.h))
   or `"s3"` ([inc/s3_backup.h](inc/s3_backup.h)).
 
+`loadDataRange` and `checkDataRange` may be called from several threads at
+once on one `IRestore`: both storage backends read at an offset of their own.
+
 `BackupInfo` describes the image being backed up (sector size, physical
 sector size, sector count, chunk alignment/size bounds, compression level,
 encryption algorithm, full/incremental).

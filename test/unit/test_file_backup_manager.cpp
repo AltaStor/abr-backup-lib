@@ -17,6 +17,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "abr_backup_format.h"
@@ -275,6 +276,55 @@ namespace
         ASSERT_TRUE(restore->loadDataRange(0, loaded.data(), loaded.size(), 0));
         EXPECT_EQ(loaded, original);
 
+        EXPECT_TRUE(restore->close());
+    }
+
+    TEST_F(FileBackupManagerTest, LoadsFromSeveralThreadsEachGetTheirOwnChunk)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        // Sixteen chunks of 16 KiB, as ChainDecoder's threads load them from one backup at the same time.
+        Abr::BackupInfo info = defaultInfo();
+        info.maxDataBlock = 0x4000;
+        const auto original = ut::randomBuffer(16 * 0x4000, 0x7ead);
+
+        std::shared_ptr<Abr::IBackup> backup;
+        ASSERT_TRUE(manager->createBackup(kPath, kName, info, backup));
+        auto bytes = original;
+        ASSERT_TRUE(backup->saveDataRange(bytes.data(), static_cast<uint32_t>(bytes.size()), 0));
+        ASSERT_TRUE(backup->finalizeBackup());
+
+        std::shared_ptr<Abr::IRestore> restore;
+        ASSERT_TRUE(manager->openBackup(kPath, kName, restore));
+
+        std::vector<Abr::Range> ranges;
+        ASSERT_TRUE(restore->getDataRanges(ranges));
+        ASSERT_EQ(ranges.size(), 16u);
+
+        // Each thread walks the chunks from a different start, many times over.
+        std::vector<int> mismatches(8, 0);
+        std::vector<std::thread> threads;
+        for (size_t t = 0; t < mismatches.size(); ++t) {
+            threads.emplace_back([&, t] {
+                std::vector<char> loaded(0x4000);
+                for (int pass = 0; pass < 50; ++pass) {
+                    for (size_t n = 0; n < ranges.size(); ++n) {
+                        const size_t r = (n + t * 3) % ranges.size();
+                        const bool ok = restore->loadDataRange(static_cast<uint32_t>(r), loaded.data(),
+                                                               ranges[r].length, 0);
+                        if (!ok || !std::equal(loaded.begin(), loaded.end(), original.begin() + ranges[r].offset)) {
+                            ++mismatches[t];
+                        }
+                    }
+                }
+            });
+        }
+        for (auto &thread : threads) {
+            thread.join();
+        }
+
+        EXPECT_EQ(mismatches, std::vector<int>(8, 0));
         EXPECT_TRUE(restore->close());
     }
 

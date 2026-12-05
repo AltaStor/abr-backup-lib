@@ -79,6 +79,10 @@ namespace Abr
         uint32_t length;
     };
 
+    //
+    // loadDataRange and checkDataRange may be called from several threads at once: the storage backends read at
+    // an offset of their own. The other calls are made by one thread at a time.
+    //
     class IRestore
     {
     public:

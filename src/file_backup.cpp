@@ -14,6 +14,19 @@
 #include <filesystem>
 namespace fs = std::filesystem;
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include "file_backup.h"
 #include "abr_backup_format.h"
 #include "backup_core.h"
@@ -49,7 +62,10 @@ namespace Abr
     };
 
     //
-    // S3 restore from backup implementation
+    // File restore from backup implementation
+    //
+    // Reads go to an offset of their own, with no file position shared between them, so that ChainDecoder's threads
+    // can load chunks of one backup at the same time.
     //
     class FileRestore : public Abr::RestoreCore
     {
@@ -505,48 +521,97 @@ bool Abr::FileBackup::deleteFile(const std::string &fullName)
     return removeRepositoryFile(m_pManager->getFolder() + "/" + fullName);
 }
 
+namespace
+{
+    // An open file of a backup that is being read.
+    struct RestoreFile {
+        std::string path;
+#ifdef _WIN32
+        HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+        int fd = -1;
+#endif
+    };
+
+#ifdef _WIN32
+    std::string lastErrorText(DWORD error)
+    {
+        return error ? std::system_category().message(static_cast<int>(error)) : std::string("unknown error");
+    }
+#endif
+}
+
 Handle Abr::FileRestore::openFile(const std::string &fullName)
 {
-    std::string path = m_pManager->getFolder() + "/" + fullName;
+    auto *pFile = new RestoreFile;
+    pFile->path = m_pManager->getFolder() + "/" + fullName;
 
-    errno = 0;
-    std::ifstream *pFile = new std::ifstream(path, std::ios::in | std::ios::binary);
-
-    if (!pFile || pFile->fail()) {
-        std::cerr << "Failed to open file '" << path << "': " << errnoText(errno) << "\n";
+#ifdef _WIN32
+    // The narrow path is UTF-8 under the tools' manifest, as it is for the streams the backup side writes with.
+    // The share modes are the ones the C library gives a stream.
+    pFile->handle = CreateFileA(pFile->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (pFile->handle == INVALID_HANDLE_VALUE) {
+        std::cerr << "Failed to open file '" << pFile->path << "': " << lastErrorText(GetLastError()) << "\n";
         delete pFile;
         return nullptr;
     }
+#else
+    pFile->fd = ::open(pFile->path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (pFile->fd < 0) {
+        std::cerr << "Failed to open file '" << pFile->path << "': " << errnoText(errno) << "\n";
+        delete pFile;
+        return nullptr;
+    }
+#endif
 
     return pFile;
 }
 
 bool Abr::FileRestore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength)
 {
-    std::ifstream *pFile = static_cast<std::ifstream*>(hFile);
+    auto *pFile = static_cast<RestoreFile*>(hFile);
+    auto *pOut = static_cast<char*>(pDataBuf);
+    uint32_t done = 0;
 
-    if (pFile->fail()) {
-        return false;
-    }
-    
-    if (offset + dataLength > static_cast<uint64_t>(pFile->seekg(0, std::ifstream::end).tellg())) {
-        std::cerr << "Error: Attempting to read beyond the end of the file!" << std::endl;
-        return false;
-    }
+    while (done < dataLength) {
+        const uint64_t at = offset + done;
+        uint32_t count = 0;
 
-    if (pFile->tellg() != static_cast<std::streampos>(offset)) {
-        pFile->seekg(offset);
-    }
+#ifdef _WIN32
+        OVERLAPPED overlapped = {};
+        overlapped.Offset = static_cast<DWORD>(at);
+        overlapped.OffsetHigh = static_cast<DWORD>(at >> 32);
 
-    errno = 0;
-    pFile->read((char*)pDataBuf, dataLength);
+        DWORD read = 0;
+        if (!ReadFile(pFile->handle, pOut + done, dataLength - done, &read, &overlapped)) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_HANDLE_EOF) {
+                std::cerr << "Error: reading " << dataLength << " bytes at " << offset << " of '" << pFile->path
+                          << "' failed, after " << done << " bytes: " << lastErrorText(error) << std::endl;
+                return false;
+            }
+        }
+        count = read;
+#else
+        const ssize_t read = ::pread(pFile->fd, pOut + done, dataLength - done, static_cast<off_t>(at));
+        if (read < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            std::cerr << "Error: reading " << dataLength << " bytes at " << offset << " of '" << pFile->path
+                      << "' failed, after " << done << " bytes: " << errnoText(errno) << std::endl;
+            return false;
+        }
+        count = static_cast<uint32_t>(read);
+#endif
 
-    if (pFile->gcount() != dataLength) {
-        const int error = errno;
-        std::cerr << "Error: reading " << dataLength << " bytes at " << offset << " failed, after "
-                  << pFile->gcount() << " bytes: " << (pFile->eof() ? "the file ends there" : errnoText(error))
-                  << std::endl;
-        return false;
+        if (count == 0) {
+            std::cerr << "Error: reading " << dataLength << " bytes at " << offset << " of '" << pFile->path
+                      << "' failed, after " << done << " bytes: the file ends there" << std::endl;
+            return false;
+        }
+        done += count;
     }
 
     return true;
@@ -554,9 +619,13 @@ bool Abr::FileRestore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, u
 
 bool Abr::FileRestore::closeFile(Handle hFile)
 {
-    std::ifstream *pFile = static_cast<std::ifstream*>(hFile);
+    auto *pFile = static_cast<RestoreFile*>(hFile);
 
-    pFile->close();
+#ifdef _WIN32
+    CloseHandle(pFile->handle);
+#else
+    ::close(pFile->fd);
+#endif
     delete pFile;
 
     return true;
