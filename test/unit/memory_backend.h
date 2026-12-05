@@ -16,7 +16,9 @@
 
 #include "backup_core.h"
 
+#include <atomic>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -24,6 +26,24 @@
 
 namespace ut
 {
+    // A count that several threads may bump at once, and that still lets a repository be swapped as a whole.
+    struct SharedCount
+    {
+        std::atomic<int> value{0};
+
+        SharedCount() = default;
+        SharedCount(const SharedCount &other) : value(other.value.load()) {}
+
+        SharedCount &operator=(const SharedCount &other)
+        {
+            value = other.value.load();
+            return *this;
+        }
+
+        int operator++(int) { return value++; }
+        operator int() const { return value.load(); }
+    };
+
     //
     // The stored files, keyed by the name the core passes to the file
     // operations, which is "<path>/<name><ext>" relative to the repository.
@@ -48,7 +68,13 @@ namespace ut
         int failWriteAfter = -1;
 
         int writes = 0;
-        int reads = 0;
+
+        // Reads may come from several threads at once, as ChainDecoder loads chunks.
+        SharedCount reads;
+
+        // Called before every read with the file's name, the offset and the length, from the thread that reads.
+        // Returning false fails the read. A hook guards whatever it shares with the test itself.
+        std::function<bool(const std::string &, uint64_t, uint32_t)> beforeRead;
 
         bool has(const std::string &name) const
         {
@@ -300,6 +326,11 @@ namespace ut
             auto *data = m_repo.find(handle->name);
 
             m_repo.reads++;
+
+            if (m_repo.beforeRead && !m_repo.beforeRead(handle->name, offset, dataLength)) {
+                std::cerr << "Injected read failure for '" << handle->name << "'" << std::endl;
+                return false;
+            }
 
             if (!data || offset + dataLength > data->size()) {
                 std::cerr << "Error: Attempting to read beyond the end of the file!" << std::endl;

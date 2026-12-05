@@ -62,6 +62,21 @@ The public interface lives in [inc/abr_backup.h](inc/abr_backup.h):
 `loadDataRange` and `checkDataRange` may be called from several threads at
 once on one `IRestore`: both storage backends read at an offset of their own.
 
+A chain of backups, a full one and the incrementals taken on top of it, is
+read as one disk through [inc/abr_chain.h](inc/abr_chain.h):
+
+- `Abr::buildChainPlan(backups, names, plan, total)` — where every block of
+  the merged image comes from: the newest backup that holds it.
+- `Abr::ChainDecoder` — reads the merged image by offset. Stored chunks are
+  fetched and decoded on a pool of threads, in one of two modes the caller
+  picks with `ChainReadOptions`:
+  - `ReadAhead`, for restores and copies that read the image once in order:
+    the next chunks of the plan are fetched ahead of the caller and dropped
+    once read.
+  - `BlockCache`, for random access such as file-level restore: decoded
+    chunks are kept by least recent use, bounded in bytes and in chunks, and
+    fetched ahead only while reads follow each other.
+
 `BackupInfo` describes the image being backed up (sector size, physical
 sector size, sector count, chunk alignment/size bounds, compression level,
 encryption algorithm, full/incremental).
@@ -124,6 +139,9 @@ GoogleTest-based tests that exercise the library's internals directly
   initialization/permissions, listing, backup lifecycle, and metadata.
 - `test_backup_manager_factory.cpp` — `createBackupManager` mode
   dispatch and error handling.
+- `test_chain_decoder.cpp` — the chain plan, and `ChainDecoder` in both
+  modes: the merged image, chunks fetched ahead and dropped, the cache's
+  eviction, failed and cancelled loads while chunks are in flight.
 
 Run them with:
 

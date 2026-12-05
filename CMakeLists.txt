@@ -80,11 +80,14 @@ else()
     endif()
 endif()
 
+find_package(Threads REQUIRED)
+
 add_library(backuplib STATIC
     src/file_backup.cpp
     src/s3_backup.cpp
     src/backup_core.cpp
     src/abr_backup.cpp
+    src/chain_decoder.cpp
 )
 
 target_include_directories(backuplib
@@ -105,6 +108,8 @@ target_link_libraries(backuplib
         ${ZSTD_LINK_TARGET}
         ${CRC32C_LINK_TARGET}
         OpenSSL::Crypto
+        # ChainDecoder fetches and decodes chunks on threads of its own.
+        Threads::Threads
 )
 
 if(ABR_BACKUP_BUILD_TESTS OR ABR_BACKUP_BUILD_UNIT_TESTS)
