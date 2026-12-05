@@ -178,6 +178,10 @@ struct Abr::ChainDecoder::State
     uint32_t run = 0;
     int64_t frontier = -1;
 
+    // Chunks the run has entered. In BlockCache mode the window ahead starts at one chunk and doubles with each, as
+    // a run of small reads inside one chunk is as often a small file as the start of a large one.
+    uint32_t runChunks = 0;
+
     std::mutex mutex;
     std::condition_variable loaded; // a chunk got ready or was given up, or the reads were cancelled
     std::condition_variable work;   // a chunk was queued, or the threads have to stop
@@ -189,12 +193,29 @@ struct Abr::ChainDecoder::State
     uint64_t heldBytes = 0;     // of every entry, whatever its state
     uint32_t heldChunks = 0;
     int64_t current = -1;       // the chunk being read, never evicted, since the next read may want more of it
-    int64_t scheduledFrom = -1; // the chunk the window ahead was last counted from
+    int64_t scheduledFrom = -1; // the chunk the window ahead was last counted from, and its width
+    uint32_t scheduledWindow = 0;
     bool stopping = false;
     std::atomic<bool> cancelled{false};
     ChainReadStats stats;
 
     std::vector<std::thread> threads;
+    bool started = false;
+
+    // Starts the threads, on the first read rather than at open: threads do not survive a fork.
+    bool start()
+    {
+        started = true;
+        try {
+            for (uint32_t t = 0; t < options.threads && depth; ++t) {
+                threads.emplace_back([this] { worker(); });
+            }
+        } catch (const std::system_error& e) {
+            std::cerr << "Error: failed to start a thread to read the chain: " << e.what() << "\n";
+            return false;
+        }
+        return true;
+    }
 
     bool fits(uint32_t length) const
     {
@@ -311,10 +332,11 @@ struct Abr::ChainDecoder::State
     // Chunk k and the caller's current chunk stay.
     void schedule(uint32_t k, uint32_t window, uint64_t piece)
     {
-        if (!window || scheduledFrom == static_cast<int64_t>(k)) {
+        if (!window || (scheduledFrom == static_cast<int64_t>(k) && scheduledWindow >= window)) {
             return;
         }
         scheduledFrom = k;
+        scheduledWindow = window;
 
         const uint64_t last = std::min<uint64_t>(chunks.size() - 1, uint64_t(k) + window);
         bool queued = false;
@@ -557,20 +579,8 @@ bool Abr::ChainDecoder::open(const std::vector<std::shared_ptr<IRestore>>& backu
         state->budgetBytes = options.cacheBytes;
     }
 
+    state->opened = true;
     m_state = std::move(state);
-
-    try {
-        State* pState = m_state.get();
-        for (uint32_t t = 0; t < options.threads && pState->depth; ++t) {
-            pState->threads.emplace_back([pState] { pState->worker(); });
-        }
-    } catch (const std::system_error& e) {
-        std::cerr << "Error: failed to start a thread to read the chain: " << e.what() << "\n";
-        close();
-        return false;
-    }
-
-    m_state->opened = true;
     return true;
 }
 
@@ -618,6 +628,9 @@ bool Abr::ChainDecoder::read(uint64_t offset, uint32_t length, void* pBuf)
         std::cerr << "Error: the read was cancelled\n";
         return false;
     }
+    if (!s.started && !s.start()) {
+        return false;
+    }
     if (offset > s.size || length > s.size - offset) {
         std::cerr << "Error: a read of " << length << " bytes at offset " << offset << " is past the end of the "
                   << "image (" << s.size << " bytes)\n";
@@ -631,7 +644,8 @@ bool Abr::ChainDecoder::read(uint64_t offset, uint32_t length, void* pBuf)
     // requests that arrive slightly out of order. In ReadAhead mode only a step back breaks it: a jump forward over
     // a hole, as a copy of the plan makes, lands on the chunks already fetched ahead.
     const uint64_t slack = std::max<uint32_t>(s.maxChunk, 1);
-    uint32_t window = 0;
+    const bool readAhead = (s.options.mode == ChainReadMode::ReadAhead);
+    bool sequential = false;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
         const bool first = (s.stats.reads == 0);
@@ -645,12 +659,11 @@ bool Abr::ChainDecoder::read(uint64_t offset, uint32_t length, void* pBuf)
         if (broken) {
             s.breakRun();
         }
-
-        if (s.options.mode == ChainReadMode::ReadAhead || s.run >= 2) {
-            window = s.depth;
+        if (s.run == 0) {
+            s.runChunks = 0;
         }
+        sequential = !readAhead && s.run >= 2;
     }
-    const bool sequential = (s.options.mode == ChainReadMode::BlockCache && window > 0);
 
     // The first piece that reaches past the offset.
     auto it = std::upper_bound(s.plan.begin(), s.plan.end(), offset,
@@ -678,6 +691,15 @@ bool Abr::ChainDecoder::read(uint64_t offset, uint32_t length, void* pBuf)
             std::lock_guard<std::mutex> lock(s.mutex);
             again = (s.current == static_cast<int64_t>(k));
             s.current = k;
+            if (!again) {
+                ++s.runChunks;
+            }
+
+            uint32_t window = s.depth;
+            if (!readAhead) {
+                window = sequential ? std::min<uint32_t>(s.depth, 1u << std::min<uint32_t>(s.runChunks - 1, 16)) : 0;
+            }
+
             s.frontier = std::max<int64_t>(s.frontier, k);
             s.schedule(static_cast<uint32_t>(s.frontier), window, i);
         }

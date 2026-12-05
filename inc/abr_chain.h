@@ -74,6 +74,7 @@ namespace Abr
     // the next ones on its threads, so requests overlap and Zstd and AES run on several cores.
     //
     // One caller reads at a time, as with IRestore; cancel() may come from another thread.
+    // The threads start with the first read, so that a process may open a chain and then fork, as nbdkit does.
     // The backups stay the caller's: the decoder never closes them, and has to be closed before they are.
     //
     class ChainDecoder
@@ -85,7 +86,7 @@ namespace Abr
         ChainDecoder(const ChainDecoder&) = delete;
         ChainDecoder& operator=(const ChainDecoder&) = delete;
 
-        // Takes the open backups of a chain, the oldest first, works out the plan and starts the threads.
+        // Takes the open backups of a chain, the oldest first, and works out the plan.
         bool open(const std::vector<std::shared_ptr<IRestore>>& backups, const std::vector<std::string>& names,
                   const ChainReadOptions& options = ChainReadOptions());
 

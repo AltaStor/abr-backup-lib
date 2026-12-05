@@ -20,6 +20,11 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "abr_chain.h"
 
 #include "core_fixture.h"
@@ -451,11 +456,16 @@ namespace
         }
         EXPECT_EQ(decoder.stats().prefetched, 0u);
 
-        // Three reads in a row from the start of the image make a run.
+        // Three reads in a row from the start of the image make a run, which fetches one chunk ahead.
         for (uint64_t offset = 0; offset < 3 * 0x1000; offset += 0x1000) {
             ASSERT_TRUE(decoder.read(offset, 0x1000, buf.data()));
         }
-        EXPECT_TRUE(waitFor([&] { return decoder.stats().prefetched == 2; }));
+        EXPECT_TRUE(waitFor([&] { return decoder.stats().prefetched == 1; }));
+
+        // Entering the next chunk, the run fetches two ahead.
+        ASSERT_TRUE(decoder.read(kChunk, 0x1000, buf.data()));
+        EXPECT_TRUE(waitFor([&] { return decoder.stats().prefetched == 3; }));
+        EXPECT_EQ(decoder.stats().prefetchUnused, 0u);
     }
 
     TEST_F(ChainDecoderTest, AReadAwayFromARunDropsWhatWasQueuedForIt)
@@ -463,13 +473,13 @@ namespace
         writeChain();
         recordLoads();
 
-        // The one thread is held in the first chunk it fetches ahead, so the two after it stay queued.
+        // The one thread is held in the full backup's third chunk, so the incremental's after it stays queued.
         Gate gate;
         std::atomic<bool> holding{false};
-        const std::string second = fullChunk(1);
+        const std::string third = fullChunk(2);
         auto record = repo.beforeRead;
         repo.beforeRead = [&, record](const std::string &name, uint64_t offset, uint32_t length) {
-            if (name + "@" + std::to_string(offset) == second) {
+            if (name + "@" + std::to_string(offset) == third) {
                 holding = true;
                 gate.wait();
             }
@@ -479,21 +489,22 @@ namespace
         Abr::ChainDecoder decoder;
         ASSERT_TRUE(openDecoder(decoder, blockCache(1, 64, 3)));
 
+        // A run through the first chunk into the second, which fetches the two chunks after it.
         std::vector<char> buf(0x1000);
-        for (uint64_t offset = 0; offset < 3 * 0x1000; offset += 0x1000) {
+        for (uint64_t offset = 0; offset <= kChunk; offset += 0x1000) {
             ASSERT_TRUE(decoder.read(offset, 0x1000, buf.data()));
         }
         ASSERT_TRUE(waitFor([&] { return holding.load(); }));
 
         // The last chunk, far from the run.
         ASSERT_TRUE(decoder.read(7 * kChunk, 0x1000, buf.data()));
+        // Close waits for the load the thread is in, and nothing is queued after it.
         gate.open();
-        ASSERT_TRUE(waitFor([&] { return decoder.stats().prefetched == 1; }));
         decoder.close();
 
-        EXPECT_EQ(loadsOf(fullChunk(1)), 1);
-        EXPECT_EQ(loadsOf(fullChunk(2)), 0);
+        EXPECT_EQ(loadsOf(fullChunk(2)), 1);
         EXPECT_EQ(loadsOf(chunkKey("inc", kIncOffset)), 0);
+        EXPECT_EQ(loadsOf(fullChunk(3)), 0);
     }
 
     TEST_F(ChainDecoderTest, ASequentialRunDoesNotPushOutWhatRandomReadsKeep)
@@ -568,9 +579,11 @@ namespace
         writeChain();
 
         Gate gate;
+        std::atomic<bool> holding{false};
         const std::string second = fullChunk(1);
         repo.beforeRead = [&](const std::string &name, uint64_t offset, uint32_t) {
             if (name + "@" + std::to_string(offset) == second) {
+                holding = true;
                 gate.wait();
             }
             return true;
@@ -583,12 +596,14 @@ namespace
         ASSERT_TRUE(decoder.read(0, kChunk, buf.data()));
 
         // The thread is stuck in the second chunk's load, and the reader waits for it.
+        ASSERT_TRUE(waitFor([&] { return holding.load(); }));
         bool readResult = true;
         std::thread reader([&] { readResult = decoder.read(kChunk, kChunk, buf.data()); });
-        ASSERT_TRUE(waitFor([&] { return decoder.stats().waits == 1; }));
+        const bool waiting = waitFor([&] { return decoder.stats().waits == 1; });
 
         decoder.cancel();
         reader.join();
+        EXPECT_TRUE(waiting);
         EXPECT_FALSE(readResult);
         EXPECT_FALSE(decoder.read(0, kChunk, buf.data()));
 
@@ -596,6 +611,32 @@ namespace
         gate.open();
         decoder.close();
     }
+
+#ifndef _WIN32
+    TEST_F(ChainDecoderTest, AChainOpenedBeforeAForkIsReadAfterIt)
+    {
+        writeChain();
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, readAhead(2, 2)));
+
+        // nbdkit opens a chain on a file repository, then forks into the background and serves it from the child.
+        // The child reads the image and finds chunks fetched ahead, so its threads run.
+        const pid_t child = fork();
+        ASSERT_NE(child, -1);
+        if (child == 0) {
+            std::vector<char> image(decoder.size());
+            bool ok = decoder.read(0, kChunk, image.data());
+            ok = ok && waitFor([&] { return decoder.stats().prefetched > 0; });
+            ok = ok && decoder.read(kChunk, static_cast<uint32_t>(image.size() - kChunk), image.data() + kChunk);
+            _exit(ok && image == m_image ? 0 : 1);
+        }
+
+        int status = 0;
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+    }
+#endif
 
     TEST_F(ChainDecoderTest, CloseWaitsForTheChunksBeingFetched)
     {
