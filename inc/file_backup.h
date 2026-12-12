@@ -31,6 +31,10 @@ namespace Abr
         bool saveMetaData(const std::string &path, const std::string &name, std::istream &metaData) override;
 
         bool deleteBackup(const std::string &path, const std::string &name) override;
+
+        bool listNames(const std::string &path, bool recursive, std::vector<StoredName> &names) override;
+
+        MetaDataPresence metaDataPresence(const std::string &path, const std::string &name) override;
     };
 
 }

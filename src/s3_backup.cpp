@@ -12,12 +12,14 @@
 #include <chrono>
 #include <iostream>
 #include <iterator>
+#include <map>
 
 #include <aws/core/auth/AWSCredentialsProviderChain.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/http/HttpResponse.h>
 #include <aws/core/http/HttpTypes.h>
 #include <aws/s3/model/GetObjectRequest.h>
+#include <aws/s3/model/HeadObjectRequest.h>
 #include <aws/s3/model/ListObjectsV2Request.h>
 #include <aws/s3/model/PutObjectRequest.h>
 #include <aws/s3/model/DeleteObjectRequest.h>
@@ -729,7 +731,8 @@ bool Abr::S3BackupManager::openBackup(const std::string &path, const std::string
 
 bool Abr::S3BackupManager::loadMetaData(const std::string &path, const std::string &name, std::ostream &metaData)
 {
-    std::string fullPath = path + "/" + name + Abr::META_FILE_EXT;
+    // The same key deleteBackup() and the retention of a backup use, also at the top of the bucket
+    std::string fullPath = join_backup_path(path, name) + Abr::META_FILE_EXT;
 
     Aws::S3::Model::GetObjectRequest request;
     request.SetBucket(getFolder());
@@ -756,13 +759,25 @@ bool Abr::S3BackupManager::loadMetaData(const std::string &path, const std::stri
 
 bool Abr::S3BackupManager::saveMetaData(const std::string &path, const std::string &name, std::istream &metaData)
 {
-    std::string fullPath = path + "/" + name + Abr::META_FILE_EXT;
+    std::string fullPath = join_backup_path(path, name) + Abr::META_FILE_EXT;
 
     Aws::S3::Model::PutObjectRequest request;
     request.SetBucket(getFolder());
     request.SetKey(fullPath);
 
-    auto dataStream = Aws::MakeShared<Aws::IOStream>("PutObjectMetaDataStream", metaData.rdbuf());
+    // S3 wants the length of the body up front, which a pipe such as standard input cannot give, so the blob
+    // is read into memory first. Metadata is small next to the backups it describes.
+    auto dataStream = Aws::MakeShared<Aws::StringStream>("PutObjectMetaDataStream");
+    *dataStream << metaData.rdbuf();
+    if (metaData.bad()) {
+        std::cerr << "Error: the metadata for '" << fullPath << "' could not be read" << std::endl;
+        return false;
+    }
+    dataStream->clear();
+    dataStream->seekg(0, std::ios::end);
+    const auto length = static_cast<long long>(dataStream->tellg());
+    dataStream->seekg(0, std::ios::beg);
+    request.SetContentLength(length);
     request.SetBody(dataStream);
 
     auto outcome = m_s3_client->PutObject(request);
@@ -773,6 +788,94 @@ bool Abr::S3BackupManager::saveMetaData(const std::string &path, const std::stri
     }
 
     return true;
+}
+
+bool Abr::S3BackupManager::listNames(const std::string &path, bool recursive, std::vector<StoredName> &names)
+{
+    std::string prefix = path;
+    while (!prefix.empty() && prefix.back() == '/') {
+        prefix.pop_back();
+    }
+    if (!prefix.empty()) {
+        prefix.push_back('/');
+    }
+
+    Aws::S3::Model::ListObjectsV2Request request;
+    request.WithBucket(m_folder).WithPrefix(prefix);
+    if (!recursive) {
+        // The keys of subfolders come back as common prefixes, which are not listed
+        request.SetDelimiter("/");
+    }
+
+    const std::string indexExt = Abr::INDEX_FILE_EXT;
+    const std::string metaExt = Abr::META_FILE_EXT;
+    std::map<std::string, StoredName> found;
+    Aws::String continuationToken;
+
+    do {
+        if (!continuationToken.empty()) {
+            request.SetContinuationToken(continuationToken);
+        }
+
+        auto outcome = m_s3_client->ListObjectsV2(request);
+        if (!outcome.IsSuccess()) {
+            std::cerr << "Error: listObjects: " << outcome.GetError().GetMessage() << std::endl;
+            return false;
+        }
+
+        for (const auto &object : outcome.GetResult().GetContents()) {
+            std::string key = object.GetKey();
+            if (key.compare(0, prefix.length(), prefix) != 0) {
+                continue;
+            }
+            key.erase(0, prefix.length());
+
+            bool index = false;
+            bool meta = false;
+            if (key.length() > indexExt.length() &&
+                key.compare(key.length() - indexExt.length(), indexExt.length(), indexExt) == 0) {
+                index = true;
+                key.erase(key.length() - indexExt.length());
+            } else if (key.length() > metaExt.length() &&
+                       key.compare(key.length() - metaExt.length(), metaExt.length(), metaExt) == 0) {
+                meta = true;
+                key.erase(key.length() - metaExt.length());
+            } else {
+                continue;
+            }
+            if (key.empty() || key.back() == '/' || (!recursive && key.find('/') != std::string::npos)) {
+                continue;
+            }
+
+            StoredName &stored = found[key];
+            stored.name = key;
+            stored.backup = stored.backup || index;
+            stored.metadata = stored.metadata || meta;
+        }
+
+        continuationToken = outcome.GetResult().GetNextContinuationToken();
+    } while (!continuationToken.empty());
+
+    for (auto &item : found) {
+        names.push_back(item.second);
+    }
+    return true;
+}
+
+Abr::MetaDataPresence Abr::S3BackupManager::metaDataPresence(const std::string &path, const std::string &name)
+{
+    Aws::S3::Model::HeadObjectRequest request;
+    request.SetBucket(getFolder());
+    request.SetKey(join_backup_path(path, name) + Abr::META_FILE_EXT);
+
+    auto outcome = m_s3_client->HeadObject(request);
+    if (outcome.IsSuccess()) {
+        return MetaDataPresence::PRESENT;
+    }
+    if (outcome.GetError().GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND) {
+        return MetaDataPresence::ABSENT;
+    }
+    return MetaDataPresence::UNKNOWN;
 }
 
 bool Abr::S3BackupManager::deleteFile(const std::string &path)

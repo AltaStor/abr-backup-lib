@@ -109,6 +109,28 @@ namespace Abr
         std::string m_folder; // folder path or bucket name
     };
 
+    //
+    // A name a storage location holds: a backup, a metadata blob, or both under the same name
+    //
+    struct StoredName
+    {
+        std::string name; // relative to the listed path, subfolders joined with '/'
+
+        bool backup = false; // an index is stored under the name, so a backup is there
+
+        bool metadata = false; // a metadata blob is stored under the name
+    };
+
+    //
+    // Whether a metadata blob is stored under a name, so a caller can tell a missing blob from one
+    // that cannot be read
+    //
+    enum class MetaDataPresence {
+        PRESENT,
+        ABSENT,
+        UNKNOWN // the storage did not say, for example because a folder on the way cannot be read
+    };
+
     struct BackupFolderInfo
     {
         ImmutabilityMode m_immutabilitySupported = ImmutabilityMode::NONE;
@@ -141,6 +163,33 @@ namespace Abr
         virtual bool saveMetaData(const std::string &path, const std::string &name, std::istream &metaData) = 0;
 
         virtual bool deleteBackup(const std::string &path, const std::string &name) = 0;
+
+        // Lists the names stored under path that hold a backup, metadata or both, sorted by name. With recursive
+        // the names in every subfolder are listed too, as "subfolder/name". The default lists the backups of
+        // path alone, for a storage that cannot tell more.
+        virtual bool listNames(const std::string &path, bool recursive, std::vector<StoredName> &names)
+        {
+            if (recursive) {
+                return false;
+            }
+            std::vector<std::string> backups;
+            if (!listBackups(path, backups)) {
+                return false;
+            }
+            for (const auto &backup : backups) {
+                StoredName entry;
+                entry.name = backup;
+                entry.backup = true;
+                names.push_back(entry);
+            }
+            return true;
+        }
+
+        // Tells whether a metadata blob is stored under the name
+        virtual MetaDataPresence metaDataPresence(const std::string &, const std::string &)
+        {
+            return MetaDataPresence::UNKNOWN;
+        }
 
         // Changes the immutability a stored backup is already held under to the
         // given mode and period, the period counted from now. Storage that

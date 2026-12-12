@@ -10,6 +10,8 @@
 #include <sstream>
 #include <iomanip>
 #include <vector>
+#include <map>
+#include <random>
 #include <system_error>
 #include <filesystem>
 namespace fs = std::filesystem;
@@ -173,6 +175,82 @@ namespace
 
         return true;
     }
+
+    // A name for the temporary file a metadata blob is written to before it takes the place of the old one.
+    // It does not end in a backup extension, so a listing never shows it.
+    std::string temporaryMetaDataPath(const std::string &filePath)
+    {
+        std::random_device device;
+        std::ostringstream os;
+        os << filePath << ".tmp-" << std::hex << device() << device();
+        return os.str();
+    }
+
+#ifndef _WIN32
+    // Flushes a folder, so a file renamed into it stays there after a crash. A file system that cannot flush
+    // folders says so with EINVAL, which leaves nothing to do.
+    bool flushFolder(const fs::path &folder, std::string &error)
+    {
+        const int fd = ::open(folder.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+        if (fd < 0) {
+            error = errnoText(errno);
+            return false;
+        }
+        const bool flushed = ::fsync(fd) == 0 || errno == EINVAL;
+        const int flushError = errno;
+        ::close(fd);
+        if (!flushed) {
+            error = errnoText(flushError);
+        }
+        return flushed;
+    }
+
+    // Writes all of metaData to a new file and flushes it to stable storage
+    bool writeFlushedFile(const std::string &path, std::istream &metaData, std::string &error)
+    {
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0640);
+        if (fd < 0) {
+            error = "cannot create it: " + errnoText(errno);
+            return false;
+        }
+
+        std::vector<char> buffer(1 << 16);
+        bool ok = true;
+        while (ok) {
+            metaData.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            const std::streamsize count = metaData.gcount();
+            for (std::streamsize done = 0; done < count;) {
+                const ssize_t written = ::write(fd, buffer.data() + done, static_cast<size_t>(count - done));
+                if (written < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    error = "writing failed: " + errnoText(errno);
+                    ok = false;
+                    break;
+                }
+                done += written;
+            }
+            if (!metaData) {
+                break;
+            }
+        }
+        if (ok && metaData.bad()) {
+            error = "the metadata could not be read";
+            ok = false;
+        }
+        if (ok && ::fsync(fd) != 0) {
+            error = "flushing failed: " + errnoText(errno);
+            ok = false;
+        }
+        // A share reports a failed write back when the file is closed
+        if (::close(fd) != 0 && ok) {
+            error = "closing failed: " + errnoText(errno);
+            ok = false;
+        }
+        return ok;
+    }
+#endif
 }
 
 Abr::FileBackupManager::~FileBackupManager()
@@ -312,10 +390,12 @@ bool Abr::FileBackupManager::loadMetaData(const std::string &path, const std::st
 {
     std::string filePath = getFolder() + "/" + (!path.empty() ? path + "/" : "") + name + Abr::META_FILE_EXT;
 
+    errno = 0;
     auto file = std::make_shared<std::ifstream>(filePath, std::ios::in | std::ios::binary);
 
     if (!file || file->fail()) {
-        std::cerr << "Failed to open file '" << filePath << "'!" << std::endl;
+        // The reason goes first among the errors, so a caller that reports only one names it
+        std::cerr << "Error: failed to open file '" << filePath << "': " << errnoText(errno) << std::endl;
         return false;
     }
 
@@ -339,37 +419,147 @@ bool Abr::FileBackupManager::saveMetaData(const std::string &path, const std::st
     std::filesystem::path parentPath = std::filesystem::path(filePath).parent_path();
     if (!parentPath.empty() && !std::filesystem::exists(parentPath)) {
         std::error_code ec;
-        if (!std::filesystem::create_directories(parentPath, ec) && ec) {
-            std::cerr << "Failed to create directories for '" << parentPath.string() << "': " << ec.message() << std::endl;
+        if (!createProtectedDirectories(parentPath, ec)) {
+            std::cerr << "Failed to create directories for '" << parentPath.string() << "' with "
+                      << permsToOctal(BACKUP_FOLDER_PERMS) << " permissions: " << ec.message() << std::endl;
             return false;
         }
     }
 
-    auto file = std::make_shared<std::ofstream>(filePath, std::ios::out | std::ios::binary);
+    // The blob goes to a temporary file first and takes the place of the old one only once all of it is on
+    // stable storage, so a crash or a failed write leaves the previous blob, or none, never a partial one.
+    const std::string temporaryPath = temporaryMetaDataPath(filePath);
 
-    if (!file || file->fail()) {
-        std::cerr << "Failed to open file '" << filePath << "'!" << std::endl;
+#ifdef _WIN32
+    {
+        std::ofstream file(temporaryPath, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!file) {
+            std::cerr << "Failed to open file '" << temporaryPath << "'!" << std::endl;
+            return false;
+        }
+
+        // Inserting a streambuf raises failbit when it transfers zero characters, which is exactly what empty
+        // metadata does; only badbit signals a real write error.
+        file << metaData.rdbuf();
+        const bool written = !file.bad();
+        file.clear();
+        file.close();
+        if (!written || file.fail()) {
+            std::cerr << "Failed to write metadata to '" << temporaryPath << "'!" << std::endl;
+            removeRepositoryFile(temporaryPath);
+            return false;
+        }
+    }
+
+    if (!MoveFileExA(temporaryPath.c_str(), filePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::cerr << "Failed to put the metadata in place as '" << filePath << "': "
+                  << std::system_category().message(static_cast<int>(GetLastError())) << std::endl;
+        removeRepositoryFile(temporaryPath);
+        return false;
+    }
+#else
+    std::string error;
+    if (!writeFlushedFile(temporaryPath, metaData, error)) {
+        std::cerr << "Failed to write metadata to '" << temporaryPath << "': " << error << std::endl;
+        removeRepositoryFile(temporaryPath);
         return false;
     }
 
-    (*file) << metaData.rdbuf();
-    file->flush();
-
-    // Inserting a streambuf raises failbit when it transfers zero characters,
-    // which is exactly what empty metadata does; only badbit signals a real
-    // write error. Treating the empty case as a failure used to report an error
-    // after the open had already truncated any previously stored metadata.
-    // Closing can fail too, when a network share could not take what the kernel
-    // still held for the file.
-    const bool written = !file->bad();
-    file->clear();
-    file->close();
-    if (!written || file->fail()) {
-        std::cerr << "Failed to write metadata to '" << filePath << "'!" << std::endl;
+    if (::rename(temporaryPath.c_str(), filePath.c_str()) != 0) {
+        std::cerr << "Failed to put the metadata in place as '" << filePath << "': " << errnoText(errno) << std::endl;
+        removeRepositoryFile(temporaryPath);
         return false;
     }
+
+    if (!flushFolder(std::filesystem::path(filePath).parent_path(), error)) {
+        std::cerr << "Failed to flush the folder of '" << filePath << "': " << error << std::endl;
+        return false;
+    }
+#endif
 
     return true;
+}
+
+bool Abr::FileBackupManager::listNames(const std::string &path, bool recursive, std::vector<StoredName> &names)
+{
+    const fs::path base = fs::path(getFolder()) / path;
+    std::error_code ec;
+
+    if (!fs::exists(base, ec)) {
+        if (ec) {
+            std::cerr << "Error: cannot read '" << base.string() << "': " << ec.message() << std::endl;
+            return false;
+        }
+        return true;
+    }
+
+    std::map<std::string, StoredName> found;
+
+    // Notes one file under its name, when its extension is that of an index or of a metadata blob
+    auto note = [&](const fs::directory_entry &entry) {
+        std::error_code typeEc;
+        if (!entry.is_regular_file(typeEc)) {
+            return;
+        }
+        const std::string ext = entry.path().extension().string();
+        const bool index = ext == Abr::INDEX_FILE_EXT;
+        const bool meta = ext == Abr::META_FILE_EXT;
+        if (!index && !meta) {
+            return;
+        }
+        fs::path relative = entry.path().lexically_relative(base);
+        relative.replace_extension();
+        const std::string name = relative.generic_string();
+        if (name.empty() || name == ".") {
+            return;
+        }
+        StoredName &stored = found[name];
+        stored.name = name;
+        stored.backup = stored.backup || index;
+        stored.metadata = stored.metadata || meta;
+    };
+
+    // A folder that cannot be read fails the listing: leaving it out would report its backups as missing.
+    // The iterator does not say which folder it could not open, which is the last entry it gave.
+    fs::path failed = base;
+    if (recursive) {
+        fs::recursive_directory_iterator it(base, fs::directory_options::none, ec);
+        for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            note(*it);
+            failed = it->path();
+        }
+    } else {
+        fs::directory_iterator it(base, ec);
+        for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            note(*it);
+        }
+    }
+    if (ec) {
+        std::cerr << "Error: cannot list '" << failed.string() << "': " << ec.message() << std::endl;
+        return false;
+    }
+
+    for (auto &item : found) {
+        names.push_back(item.second);
+    }
+    return true;
+}
+
+Abr::MetaDataPresence Abr::FileBackupManager::metaDataPresence(const std::string &path, const std::string &name)
+{
+    const fs::path filePath = getFolder() + "/" + (!path.empty() ? path + "/" : "") + name + Abr::META_FILE_EXT;
+    std::error_code ec;
+    const fs::file_status status = fs::status(filePath, ec);
+
+    if (fs::is_regular_file(status)) {
+        return MetaDataPresence::PRESENT;
+    }
+    // Only a lookup that ran through all folders on the way tells that the blob is not there
+    if (status.type() == fs::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory)) {
+        return MetaDataPresence::ABSENT;
+    }
+    return MetaDataPresence::UNKNOWN;
 }
 
 bool Abr::FileBackupManager::deleteBackup(const std::string &path, const std::string &name)

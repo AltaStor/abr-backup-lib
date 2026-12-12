@@ -20,6 +20,10 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include "abr_backup_format.h"
 #include "file_backup.h"
 
@@ -572,7 +576,175 @@ namespace
         ut::CerrCapture cerr;
         std::ostringstream out;
         EXPECT_FALSE(manager->loadMetaData(kPath, "no-such-backup", out));
-        EXPECT_TRUE(cerr.contains("Failed to open file")) << cerr.text();
+        EXPECT_TRUE(cerr.contains("failed to open file")) << cerr.text();
+    }
+
+    TEST_F(FileBackupManagerTest, SavingMetadataLeavesNoTemporaryFile)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::istringstream first("first");
+        ASSERT_TRUE(manager->saveMetaData(kPath, kName, first));
+        std::istringstream second("second");
+        ASSERT_TRUE(manager->saveMetaData(kPath, kName, second));
+
+        std::vector<std::string> files;
+        for (const auto &entry : fs::directory_iterator(tempDir.path() / kPath)) {
+            files.push_back(entry.path().filename().string());
+        }
+        EXPECT_EQ(files, std::vector<std::string>{ kName + Abr::META_FILE_EXT });
+    }
+
+#ifndef _WIN32
+    TEST_F(FileBackupManagerTest, SavingMetadataCreatesPrivateFoldersAndFile)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::istringstream in("metadata");
+        ASSERT_TRUE(manager->saveMetaData("job/vm/session", kName, in));
+
+        for (const fs::path folder : { tempDir.path() / "job", tempDir.path() / "job" / "vm",
+                                       tempDir.path() / "job" / "vm" / "session" }) {
+            EXPECT_EQ(fs::status(folder).permissions() & fs::perms::all,
+                      fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec)
+                << folder.string();
+        }
+        const auto filePerms = fs::status(tempDir.path() / "job" / "vm" / "session" / (kName + Abr::META_FILE_EXT))
+                                   .permissions();
+        EXPECT_EQ(filePerms & (fs::perms::others_all | fs::perms::group_write | fs::perms::group_exec),
+                  fs::perms::none);
+    }
+
+    TEST_F(FileBackupManagerTest, FailedSaveKeepsThePreviousMetadata)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::istringstream first("the stored metadata");
+        ASSERT_TRUE(manager->saveMetaData(kPath, kName, first));
+
+        // A source that fails while it is read stands for a writer that died halfway
+        std::istringstream broken("partial");
+        broken.setstate(std::ios::badbit);
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(manager->saveMetaData(kPath, kName, broken));
+
+        std::ostringstream out;
+        ASSERT_TRUE(manager->loadMetaData(kPath, kName, out));
+        EXPECT_EQ(out.str(), "the stored metadata");
+
+        std::vector<std::string> files;
+        for (const auto &entry : fs::directory_iterator(tempDir.path() / kPath)) {
+            files.push_back(entry.path().filename().string());
+        }
+        EXPECT_EQ(files, std::vector<std::string>{ kName + Abr::META_FILE_EXT });
+    }
+#endif
+
+    TEST_F(FileBackupManagerTest, MetadataPresenceTellsAMissingBlob)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::istringstream in("metadata");
+        ASSERT_TRUE(manager->saveMetaData(kPath, kName, in));
+
+        EXPECT_EQ(manager->metaDataPresence(kPath, kName), Abr::MetaDataPresence::PRESENT);
+        EXPECT_EQ(manager->metaDataPresence(kPath, "other"), Abr::MetaDataPresence::ABSENT);
+        EXPECT_EQ(manager->metaDataPresence("no/such/folder", kName), Abr::MetaDataPresence::ABSENT);
+    }
+
+#ifndef _WIN32
+    TEST_F(FileBackupManagerTest, MetadataPresenceIsUnknownBehindAnUnreadableFolder)
+    {
+        if (::geteuid() == 0) {
+            GTEST_SKIP() << "root reads every folder";
+        }
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::istringstream in("metadata");
+        ASSERT_TRUE(manager->saveMetaData(kPath, kName, in));
+        fs::permissions(tempDir.path() / kPath, fs::perms::none, fs::perm_options::replace);
+
+        EXPECT_EQ(manager->metaDataPresence(kPath, kName), Abr::MetaDataPresence::UNKNOWN);
+        std::ostringstream out;
+        {
+            ut::CerrCapture cerr;
+            EXPECT_FALSE(manager->loadMetaData(kPath, kName, out));
+        }
+
+        fs::permissions(tempDir.path() / kPath, fs::perms::owner_all, fs::perm_options::replace);
+    }
+#endif
+
+    //
+    // Listing names
+    //
+
+    TEST_F(FileBackupManagerTest, ListingNamesShowsBackupsAndMetadata)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        ASSERT_NO_FATAL_FAILURE(writeBackup(manager, ut::patternBuffer(0x1000, 0x1000), kPath, "scsi0"));
+        std::istringstream disk("disk metadata");
+        ASSERT_TRUE(manager->saveMetaData(kPath, "scsi0", disk));
+        std::istringstream manifest("{}");
+        ASSERT_TRUE(manager->saveMetaData(kPath, "manifest", manifest));
+        ASSERT_TRUE(ut::writeWholeFile(tempDir.path() / kPath / "notes.txt", std::vector<char>(4, 'x')));
+
+        std::vector<Abr::StoredName> names;
+        ASSERT_TRUE(manager->listNames(kPath, false, names));
+        ASSERT_EQ(names.size(), 2u);
+        EXPECT_EQ(names[0].name, "manifest");
+        EXPECT_FALSE(names[0].backup);
+        EXPECT_TRUE(names[0].metadata);
+        EXPECT_EQ(names[1].name, "scsi0");
+        EXPECT_TRUE(names[1].backup);
+        EXPECT_TRUE(names[1].metadata);
+    }
+
+    TEST_F(FileBackupManagerTest, ListingNamesRecursivelyGivesSubpaths)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        ASSERT_NO_FATAL_FAILURE(writeBackup(manager, ut::patternBuffer(0x1000, 0x1000), "job/vm/t1", "scsi0"));
+        std::istringstream manifest("{}");
+        ASSERT_TRUE(manager->saveMetaData("job/vm/t1", "manifest", manifest));
+        std::istringstream marker("{}");
+        ASSERT_TRUE(manager->saveMetaData("", "repository", marker));
+
+        std::vector<Abr::StoredName> flat;
+        ASSERT_TRUE(manager->listNames("", false, flat));
+        ASSERT_EQ(flat.size(), 1u);
+        EXPECT_EQ(flat[0].name, "repository");
+
+        std::vector<Abr::StoredName> names;
+        ASSERT_TRUE(manager->listNames("", true, names));
+        std::vector<std::string> listed;
+        for (const auto &entry : names) {
+            listed.push_back(entry.name);
+        }
+        EXPECT_EQ(listed, (std::vector<std::string>{ "job/vm/t1/manifest", "job/vm/t1/scsi0", "repository" }));
+
+        std::vector<Abr::StoredName> below;
+        ASSERT_TRUE(manager->listNames("job", true, below));
+        ASSERT_EQ(below.size(), 2u);
+        EXPECT_EQ(below[0].name, "vm/t1/manifest");
+    }
+
+    TEST_F(FileBackupManagerTest, ListingNamesOfAMissingPathIsEmpty)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::vector<Abr::StoredName> names;
+        EXPECT_TRUE(manager->listNames("no-such-path", true, names));
+        EXPECT_TRUE(names.empty());
     }
 
     //

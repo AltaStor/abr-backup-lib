@@ -44,7 +44,13 @@ The public interface lives in [inc/abr_backup.h](inc/abr_backup.h):
     start a new backup, returning an `IBackup` to write into.
   - `openBackup(path, name, pRestore, decryptionKey = "")` — open an
     existing backup for restore, returning an `IRestore`.
-  - `loadMetaData` / `saveMetaData` — read/write the metadata blob.
+  - `loadMetaData` / `saveMetaData` — read/write the metadata blob. On a
+    file storage a save goes through a temporary file that is flushed and
+    renamed over the old blob, so a failed save leaves the previous one.
+  - `metaDataPresence(path, name)` — whether a metadata blob is stored under
+    a name, so a missing blob can be told from one that cannot be read.
+  - `listNames(path, recursive, names)` — list the names that hold a backup,
+    metadata or both, also in every subfolder.
   - `deleteBackup(path, name)` — remove a backup and its files.
 - `Abr::IBackup` — write side of a backup in progress:
   - `saveDataRange(buf, length, origOffset)` — write a chunk at a given
