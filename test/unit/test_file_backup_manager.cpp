@@ -681,6 +681,47 @@ namespace
 #endif
 
     //
+    // Reading what a backup says about itself
+    //
+
+    TEST_F(FileBackupManagerTest, BackupInfoIsReadFromTheIndexHeader)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+        ASSERT_NO_FATAL_FAILURE(writeBackup(manager, ut::patternBuffer(0x1000, 0x1000)));
+
+        Abr::BackupInfo info = {};
+        ASSERT_TRUE(manager->readBackupInfo(kPath, kName, info));
+
+        EXPECT_EQ(info.sectors, defaultInfo().sectors);
+        EXPECT_EQ(info.sectorSize, defaultInfo().sectorSize);
+        EXPECT_EQ(info.phySectorSize, defaultInfo().phySectorSize);
+        EXPECT_EQ(info.incremental, 0);
+        EXPECT_EQ(info.orig_data_size, 0x1000u);
+        EXPECT_EQ(info.m_immutabilityMode, Abr::ImmutabilityMode::NONE);
+    }
+
+    TEST_F(FileBackupManagerTest, BackupInfoOfAMissingOrDamagedIndexFails)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        Abr::BackupInfo info = {};
+        {
+            ut::CerrCapture cerr;
+            EXPECT_FALSE(manager->readBackupInfo(kPath, kName, info));
+        }
+
+        ASSERT_NO_FATAL_FAILURE(writeBackup(manager, ut::patternBuffer(0x1000, 0x1000)));
+        const fs::path index = tempDir.path() / kPath / (kName + Abr::INDEX_FILE_EXT);
+        ASSERT_TRUE(ut::writeWholeFile(index, std::vector<char>(sizeof(Abr::IndexHeader), 'x')));
+
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(manager->readBackupInfo(kPath, kName, info));
+        EXPECT_TRUE(cerr.contains("Invalid index file signature")) << cerr.text();
+    }
+
+    //
     // Listing names
     //
 

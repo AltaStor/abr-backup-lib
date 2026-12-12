@@ -441,10 +441,14 @@ int Abr::S3BackupManager::retentionDaysLeft(const Aws::Utils::DateTime &retainUn
 //
 // What the storage really holds one object under.
 //
-bool Abr::S3BackupManager::readBackupRetention(const std::string &key, ImmutabilityMode &mode, int &days)
+bool Abr::S3BackupManager::readBackupRetention(const std::string &key, ImmutabilityMode &mode, int &days,
+                                               int64_t *pUntil)
 {
     mode = ImmutabilityMode::NONE;
     days = 0;
+    if (pUntil) {
+        *pUntil = 0;
+    }
 
     Aws::S3::Model::GetObjectRetentionRequest request;
     request.SetBucket(m_folder);
@@ -473,6 +477,8 @@ bool Abr::S3BackupManager::readBackupRetention(const std::string &key, Immutabil
     if (mode == ImmutabilityMode::NONE || days <= 0) {
         mode = ImmutabilityMode::NONE;
         days = 0;
+    } else if (pUntil) {
+        *pUntil = retention.GetRetainUntilDate().Millis() / 1000;
     }
 
     return true;
@@ -720,12 +726,30 @@ bool Abr::S3BackupManager::openBackup(const std::string &path, const std::string
     // restored at all.
     ImmutabilityMode mode = ImmutabilityMode::NONE;
     int days = 0;
+    int64_t until = 0;
 
-    readBackupRetention(join_backup_path(path, name) + Abr::INDEX_FILE_EXT, mode, days);
-    backup->setImmutability(mode, days);
+    readBackupRetention(join_backup_path(path, name) + Abr::INDEX_FILE_EXT, mode, days, &until);
+    backup->setImmutability(mode, days, until);
 
     pRestore = backup;
     
+    return true;
+}
+
+bool Abr::S3BackupManager::readBackupInfo(const std::string &path, const std::string &name, BackupInfo &info)
+{
+    S3Restore backup(shared_from_this());
+
+    if (!backup.readInfo(path, name)) {
+        return false;
+    }
+
+    info = backup.getInfo();
+
+    // The index object stands for the backup here too, as when a backup is opened
+    readBackupRetention(join_backup_path(path, name) + Abr::INDEX_FILE_EXT, info.m_immutabilityMode,
+                        info.m_immutabilityDays, &info.m_immutabilityUntil);
+
     return true;
 }
 

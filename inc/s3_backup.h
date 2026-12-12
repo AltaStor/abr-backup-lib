@@ -138,6 +138,8 @@ namespace Abr
 
         MetaDataPresence metaDataPresence(const std::string &path, const std::string &name) override;
 
+        bool readBackupInfo(const std::string &path, const std::string &name, BackupInfo &info) override;
+
         bool updateRetention(const std::string &path, const std::string &name,
                      ImmutabilityMode mode, int days) override;
 
@@ -244,7 +246,8 @@ namespace Abr
         // no retention to report -- an object written without one, or a target
         // that does not implement Object Lock at all -- which leaves `mode` NONE
         // and `days` 0, the same as an expired retention.
-        bool readBackupRetention(const std::string &key, ImmutabilityMode &mode, int &days);
+        // pUntil gets the moment the hold ends, in seconds since the Unix epoch (UTC), and 0 without one.
+        bool readBackupRetention(const std::string &key, ImmutabilityMode &mode, int &days, int64_t *pUntil = nullptr);
 
         // Writes a retention onto an object that already exists. Unlike
         // applyRetention(), which stamps one on the way in, this is what changes

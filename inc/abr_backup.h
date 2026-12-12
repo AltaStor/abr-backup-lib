@@ -185,6 +185,19 @@ namespace Abr
             return true;
         }
 
+        // Reads what a backup says about itself from its index header and, from storage that holds backups
+        // immutable, the hold it is under. The index records stay unread, which verify is what checks.
+        // May be called from several threads at once, as loadMetaData() and metaDataPresence() may.
+        virtual bool readBackupInfo(const std::string &path, const std::string &name, BackupInfo &info)
+        {
+            std::shared_ptr<IRestore> pRestore;
+            if (!openBackup(path, name, pRestore)) {
+                return false;
+            }
+            info = pRestore->getInfo();
+            return pRestore->close();
+        }
+
         // Tells whether a metadata blob is stored under the name
         virtual MetaDataPresence metaDataPresence(const std::string &, const std::string &)
         {

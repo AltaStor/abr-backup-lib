@@ -115,6 +115,10 @@ namespace Abr
 
         virtual bool open(const std::string &path, const std::string &name, const std::string decryptionKey = "");
 
+        // Reads and checks the index header alone, which is all getInfo() needs. The index records stay unread, so
+        // the object serves no other call.
+        bool readInfo(const std::string &path, const std::string &name);
+
         const BackupInfo& getInfo() override {
             return m_info;
         }
@@ -123,9 +127,10 @@ namespace Abr
         // The index header keeps no retention of its own -- it is the storage
         // that holds a backup immutable -- so the manager that opened the backup
         // fills this in from what the storage reports.
-        void setImmutability(ImmutabilityMode mode, int days) {
+        void setImmutability(ImmutabilityMode mode, int days, int64_t until = 0) {
             m_info.m_immutabilityMode = mode;
             m_info.m_immutabilityDays = days;
+            m_info.m_immutabilityUntil = until;
         }
 
         bool getDataRanges(std::vector<Range> &ranges) override;
@@ -148,6 +153,10 @@ namespace Abr
         virtual bool deleteFile(const std::string &fullName) = 0;
 
         int decryptData(const void *input, int inlen, void *output, int outlen, uint64_t offset);
+
+    private:
+        // Reads the header of an open index file, checks it and takes what getInfo() reports from it
+        bool readHeader(Handle hIndexFile, const std::string &indexPath, Abr::IndexHeader &indexHeader);
 
     protected:
         std::shared_ptr<IBackupManager> m_pManager;

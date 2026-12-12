@@ -386,6 +386,18 @@ bool Abr::FileBackupManager::openBackup(const std::string &path, const std::stri
     return true;
 }
 
+bool Abr::FileBackupManager::readBackupInfo(const std::string &path, const std::string &name, BackupInfo &info)
+{
+    FileRestore backup(shared_from_this());
+
+    if (!backup.readInfo(path, name)) {
+        return false;
+    }
+
+    info = backup.getInfo();
+    return true;
+}
+
 bool Abr::FileBackupManager::loadMetaData(const std::string &path, const std::string &name, std::ostream &metaData)
 {
     std::string filePath = getFolder() + "/" + (!path.empty() ? path + "/" : "") + name + Abr::META_FILE_EXT;

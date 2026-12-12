@@ -723,33 +723,20 @@ Abr::RestoreCore::~RestoreCore()
     assert(m_hDataFile == nullptr);
 }
 
-bool Abr::RestoreCore::open(const std::string &path, const std::string &name, const std::string decryptionKey)
+bool Abr::RestoreCore::readHeader(Handle hIndexFile, const std::string &indexPath, Abr::IndexHeader &indexHeader)
 {
-    std::string indexPath = join_backup_path(path, name) + Abr::INDEX_FILE_EXT;
-
-    Handle hIndexFile = openFile(indexPath);
-    if (!hIndexFile) {
-        std::cerr << "Failed to open index file " << indexPath << std::endl;
-        return false;
-    }
-
-    Abr::IndexHeader indexHeader;
-
     if (!readFile(hIndexFile, &indexHeader, 0, sizeof(indexHeader))) {
         std::cerr << "Failed to read index header from file " << indexPath << std::endl;
-        closeFile(hIndexFile);
         return false;
     }
 
     if (memcmp(indexHeader.signature, Abr::INDEX_FILE_SIGNATURE, sizeof(indexHeader.signature)) != 0) {
         std::cerr << "Invalid index file signature in file " << indexPath << std::endl;
-        closeFile(hIndexFile);
         return false;
     }
 
     if (indexHeader.version != Abr::INDEX_FILE_VERSION) {
         std::cerr << "Invalid index file version in file " << indexPath << std::endl;
-        closeFile(hIndexFile);
         return false;
     }
 
@@ -763,7 +750,6 @@ bool Abr::RestoreCore::open(const std::string &path, const std::string &name, co
         computedHeaderCrc = crc32c::Crc32c(reinterpret_cast<const uint8_t *>(&indexHeader), sizeof(indexHeader));
         if (computedHeaderCrc != savedHeaderCrc) {
             std::cerr << "Header CRC32C mismatch in file " << indexPath << std::endl;
-            closeFile(hIndexFile);
             return false;
         }
         indexHeader.header_crc32c = savedHeaderCrc;
@@ -781,7 +767,6 @@ bool Abr::RestoreCore::open(const std::string &path, const std::string &name, co
     
     if (m_info.sectorSize != 512 && m_info.sectorSize != 4096) {
         std::cerr << "Invalid sector size in file " << indexPath << std::endl;
-        closeFile(hIndexFile);
         return false;
     }
 
@@ -789,18 +774,55 @@ bool Abr::RestoreCore::open(const std::string &path, const std::string &name, co
         // Support only zstd for now
         if (m_info.compression > 22) {
             std::cerr << "Unsupported zstd compression level " << m_info.compression << std::endl;
-            closeFile(hIndexFile);
             return false;
         }
     }
 
-    if (m_info.encryption) {
-        if (m_info.encryption > 1) {
-            std::cerr << "Unsupported encryption algorithm " << m_info.encryption << std::endl;
-            closeFile(hIndexFile);
-            return false;
-        }
+    if (m_info.encryption > 1) {
+        std::cerr << "Unsupported encryption algorithm " << static_cast<int>(m_info.encryption) << std::endl;
+        return false;
+    }
 
+    m_info.sectors = indexHeader.image_size / m_info.sectorSize;
+
+    return true;
+}
+
+bool Abr::RestoreCore::readInfo(const std::string &path, const std::string &name)
+{
+    const std::string indexPath = join_backup_path(path, name) + Abr::INDEX_FILE_EXT;
+
+    Handle hIndexFile = openFile(indexPath);
+    if (!hIndexFile) {
+        std::cerr << "Failed to open index file " << indexPath << std::endl;
+        return false;
+    }
+
+    Abr::IndexHeader indexHeader;
+    const bool read = readHeader(hIndexFile, indexPath, indexHeader);
+
+    closeFile(hIndexFile);
+    return read;
+}
+
+bool Abr::RestoreCore::open(const std::string &path, const std::string &name, const std::string decryptionKey)
+{
+    std::string indexPath = join_backup_path(path, name) + Abr::INDEX_FILE_EXT;
+
+    Handle hIndexFile = openFile(indexPath);
+    if (!hIndexFile) {
+        std::cerr << "Failed to open index file " << indexPath << std::endl;
+        return false;
+    }
+
+    Abr::IndexHeader indexHeader;
+
+    if (!readHeader(hIndexFile, indexPath, indexHeader)) {
+        closeFile(hIndexFile);
+        return false;
+    }
+
+    if (m_info.encryption) {
         memcpy(m_cryptoIV, indexHeader.encryption_iv, sizeof(m_cryptoIV));
         memset(m_cryptoKey, 0, sizeof(m_cryptoKey));
 
@@ -814,8 +836,6 @@ bool Abr::RestoreCore::open(const std::string &path, const std::string &name, co
             }
         }
     }
-
-    m_info.sectors = indexHeader.image_size / m_info.sectorSize;
 
     m_path = path;
     m_name = name;

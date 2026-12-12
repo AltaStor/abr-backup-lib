@@ -35,6 +35,8 @@ namespace Abr
         bool listNames(const std::string &path, bool recursive, std::vector<StoredName> &names) override;
 
         MetaDataPresence metaDataPresence(const std::string &path, const std::string &name) override;
+
+        bool readBackupInfo(const std::string &path, const std::string &name, BackupInfo &info) override;
     };
 
 }
