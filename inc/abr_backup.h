@@ -107,6 +107,10 @@ namespace Abr
         bool m_createFolderIfMissing;
 
         std::string m_folder; // folder path or bucket name
+
+        // A file storage folder may let its group write, as one an admin shares over SMB by hand for the hosts
+        // that write into it. Others must still have no access to it.
+        bool m_groupMayWrite = false;
     };
 
     //

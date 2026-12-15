@@ -289,18 +289,21 @@ bool Abr::FileBackupManager::initialize(const Abr::BackupManagerParams& params)
         // it inherits from where it was created, decides who can read it.
 #else
         // An existing folder is only used when it is not more permissive than 0750,
-        // otherwise the backup content would be readable/writable by unrelated users
+        // otherwise the backup content would be readable/writable by unrelated users.
+        // A caller may let the group write, for a folder shared with the hosts that write into it.
         fs::perms perms = fs::status(dirPath, ec).permissions();
         if (ec) {
             std::cerr << "Failed to read permissions of '" << params.m_folder << "': " << ec.message() << std::endl;
             return false;
         }
 
-        fs::perms extra = perms & fs::perms::all & ~BACKUP_FOLDER_PERMS;
+        const fs::perms allowed =
+            params.m_groupMayWrite ? BACKUP_FOLDER_PERMS | fs::perms::group_write : BACKUP_FOLDER_PERMS;
+        fs::perms extra = perms & fs::perms::all & ~allowed;
         if (extra != fs::perms::none) {
             if (!params.m_createFolderIfMissing) {
                 std::cerr << "Directory '" << params.m_folder << "' has permissions " << permsToOctal(perms)
-                          << ", expected " << permsToOctal(BACKUP_FOLDER_PERMS) << " or stricter!" << std::endl;
+                          << ", expected " << permsToOctal(allowed) << " or stricter!" << std::endl;
                 return false;
             }
 

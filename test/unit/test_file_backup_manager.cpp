@@ -52,12 +52,14 @@ namespace
     protected:
         // A manager on the temporary directory, ready to use.
         std::shared_ptr<Abr::FileBackupManager> openManager(bool createIfMissing = false,
-                                                            const std::string &folder = "")
+                                                            const std::string &folder = "",
+                                                            bool groupMayWrite = false)
         {
             Abr::BackupManagerParams params;
             params.m_size = sizeof(params);
             params.m_createFolderIfMissing = createIfMissing;
             params.m_folder = folder.empty() ? tempDir.str() : folder;
+            params.m_groupMayWrite = groupMayWrite;
 
             auto manager = std::make_shared<Abr::FileBackupManager>();
             if (!manager->initialize(params)) {
@@ -200,6 +202,70 @@ namespace
         // than required stays that way.
         ASSERT_NE(openManager(true), nullptr);
         EXPECT_EQ(ut::modeOf(tempDir.path()), 0700u);
+    }
+
+    TEST_F(FileBackupManagerTest, InitializeRejectsAFolderTheGroupMayWriteInto)
+    {
+        if (!ut::kPosixModes) {
+            GTEST_SKIP() << "no permission bits to check on this platform";
+        }
+
+        std::error_code ec;
+        fs::permissions(tempDir.path(), fs::perms::owner_all | fs::perms::group_all, fs::perm_options::replace, ec);
+        ASSERT_FALSE(ec);
+
+        ut::CerrCapture cerr;
+        EXPECT_EQ(openManager(false), nullptr);
+        EXPECT_TRUE(cerr.contains("has permissions 770, expected 750 or stricter")) << cerr.text();
+    }
+
+    TEST_F(FileBackupManagerTest, InitializeTakesAFolderTheGroupMayWriteIntoWhenAllowed)
+    {
+        if (!ut::kPosixModes) {
+            GTEST_SKIP() << "no permission bits to check on this platform";
+        }
+
+        std::error_code ec;
+        fs::permissions(tempDir.path(), fs::perms::owner_all | fs::perms::group_all, fs::perm_options::replace, ec);
+        ASSERT_FALSE(ec);
+
+        // A folder shared with the hosts keeps the group's write, and nothing is changed.
+        ASSERT_NE(openManager(false, "", true), nullptr);
+        ASSERT_NE(openManager(true, "", true), nullptr);
+        EXPECT_EQ(ut::modeOf(tempDir.path()), 0770u);
+    }
+
+    TEST_F(FileBackupManagerTest, InitializeRejectsAFolderOthersMayReachEvenWhenTheGroupMayWrite)
+    {
+        if (!ut::kPosixModes) {
+            GTEST_SKIP() << "no permission bits to check on this platform";
+        }
+
+        std::error_code ec;
+        fs::permissions(tempDir.path(), fs::perms::owner_all | fs::perms::group_all | fs::perms::others_exec,
+                        fs::perm_options::replace, ec);
+        ASSERT_FALSE(ec);
+
+        ut::CerrCapture cerr;
+        EXPECT_EQ(openManager(false, "", true), nullptr);
+        EXPECT_TRUE(cerr.contains("has permissions 771, expected 770 or stricter")) << cerr.text();
+    }
+
+    TEST_F(FileBackupManagerTest, InitializeTightensOnlyWhatOthersHaveWhenTheGroupMayWrite)
+    {
+        if (!ut::kPosixModes) {
+            GTEST_SKIP() << "no permission bits to tighten on this platform";
+        }
+
+        std::error_code ec;
+        fs::permissions(tempDir.path(), fs::perms::all, fs::perm_options::replace, ec);
+        ASSERT_FALSE(ec);
+
+        ut::CerrCapture cerr;
+        ASSERT_NE(openManager(true, "", true), nullptr);
+
+        EXPECT_EQ(ut::modeOf(tempDir.path()), 0770u);
+        EXPECT_TRUE(cerr.contains("from 777 to 770")) << cerr.text();
     }
 
     TEST_F(FileBackupManagerTest, TheManagerReportsItsFolder)

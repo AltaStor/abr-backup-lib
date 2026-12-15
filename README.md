@@ -91,7 +91,8 @@ encryption algorithm, full/incremental).
 
 - **File** (`FileBackupManager`) — stores backups under a local folder,
   which it locks down to `750` permissions (or stricter) and can create
-  on demand.
+  on demand. With `m_groupMayWrite` it accepts `770`, for a folder shared
+  with the hosts that write into it; others still get nothing.
 - **S3** (`S3BackupManager`) — stores backups as objects in an S3-compatible
   bucket via the AWS SDK for C++. Supports a custom endpoint, region,
   credentials/profile, path-style addressing, and TLS verification
