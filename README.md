@@ -97,7 +97,9 @@ encryption algorithm, full/incremental).
   bucket via the AWS SDK for C++. Supports a custom endpoint, region,
   credentials/profile, path-style addressing, and TLS verification
   toggling; can create the bucket if missing and cleans up any multipart
-  uploads left behind by an interrupted run.
+  uploads left behind by an interrupted run. With a region or an endpoint
+  named, the client does not ask the EC2 instance metadata service for a
+  region, a question that outside EC2 only waits for a timeout.
 
 On Windows the library tells OpenSSL to read no configuration file. OpenSSL
 looks for `openssl.cnf` in the directory it was built for, which may be one

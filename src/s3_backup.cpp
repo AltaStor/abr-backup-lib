@@ -167,7 +167,12 @@ bool Abr::S3BackupManager::initialize(const Abr::BackupManagerParams& params)
     
     m_params = reinterpret_cast<const S3BackupManagerParams &>(params);
 
-    Aws::Client::ClientConfiguration config;
+    // A default configuration asks the EC2 instance metadata service for the region.
+    // Only an EC2 instance has that service. Anywhere else the question waits for a connection to time out,
+    // on Windows for 21 s in every run. So it is not asked when the caller names the region or an endpoint of its own.
+    Aws::Client::ClientConfigurationInitValues initValues;
+    initValues.shouldDisableIMDS = !m_params.m_region.empty() || !m_params.m_serverUrl.empty();
+    Aws::Client::ClientConfiguration config(initValues);
 
     if (!m_params.m_region.empty()) {
         config.region = m_params.m_region;
