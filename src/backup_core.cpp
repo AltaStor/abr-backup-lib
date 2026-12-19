@@ -26,6 +26,15 @@ static_assert(sizeof(Abr::IndexRecord) == Abr::INDEX_FILE_RECORD_SIZE, "ABR Inde
 // rather than left to produce them.
 static_assert(std::endian::native == std::endian::little, "ABR index format requires a little-endian host");
 
+#ifdef _WIN32
+// OpenSSL reads openssl.cnf from the directory it was built for when an algorithm is first asked for, and loads the
+// libraries that file names. On Windows that directory is a path below the root of the drive, where any local user
+// may create it, and the process that would load those libraries is often an administrator's.
+// Nothing here needs a configuration file, since the default provider is built in. So OpenSSL is told, before
+// anything else can use it, never to read one.
+static const int g_opensslReadsNoConfiguration = OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, nullptr);
+#endif
+
 // AES-256-GCM is used with the standard 12-byte nonce. The header keeps a 16-byte IV, of which only the first 12
 // bytes form the nonce: that is what OpenSSL used when the IV length was left at its default, and every existing
 // encrypted backup depends on exactly that. The chunk's original offset is XORed little-endian into the first 8

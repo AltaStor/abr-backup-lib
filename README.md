@@ -99,6 +99,10 @@ encryption algorithm, full/incremental).
   toggling; can create the bucket if missing and cleans up any multipart
   uploads left behind by an interrupted run.
 
+On Windows the library tells OpenSSL to read no configuration file. OpenSSL
+looks for `openssl.cnf` in the directory it was built for, which may be one
+that any local user can create, and loads the libraries that file names.
+
 ## Building
 
 This repository vendors [google/crc32c](https://github.com/google/crc32c)
