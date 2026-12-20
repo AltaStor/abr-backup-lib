@@ -64,6 +64,17 @@ namespace
         EXPECT_TRUE(restore->close());
     }
 
+    TEST_F(EncryptionTest, ABackupWithoutRandomDataForItsKeyIsRefused)
+    {
+        ut::MemoryBackup backup(repo, manager);
+        backup.failRandomBytes = true;
+
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(backup.create(kPath, kName, encryptedInfo(), kKey));
+        EXPECT_TRUE(cerr.contains("random source")) << cerr.text();
+        EXPECT_TRUE(repo.files.empty()) << "a file was left in the repository";
+    }
+
     TEST_F(EncryptionTest, TheHeaderRecordsTheAlgorithmAndKeyMaterial)
     {
         writeBackup(encryptedInfo(), { { 0, ut::patternBuffer(0x1000, 0x1000) } }, kKey);

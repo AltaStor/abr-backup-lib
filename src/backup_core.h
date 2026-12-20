@@ -67,6 +67,10 @@ namespace Abr
         // files is not an error.
         virtual bool deleteFile(const std::string &fullName) = 0;
 
+        // Fills the buffer from the random source of OpenSSL. False when it has none to give, which leaves the buffer
+        // unset, so nothing may be encrypted with it.
+        virtual bool randomBytes(uint8_t *buf, size_t length);
+
         uint32_t findEmptyBlockLength(uint8_t *buf, uint32_t length, uint32_t blockSize);
         uint32_t findNonEmptyBlockLength(uint8_t *buf, uint32_t length, uint32_t blockSize);
 

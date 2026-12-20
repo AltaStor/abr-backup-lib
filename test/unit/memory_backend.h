@@ -192,6 +192,9 @@ namespace ut
         using Abr::BackupCore::findEmptyBlockLength;
         using Abr::BackupCore::findNonEmptyBlockLength;
 
+        // Stands in for a random source that has nothing to give
+        bool failRandomBytes = false;
+
         // The write sizes decide between the direct write path used by the file
         // backend and the buffered path used by the S3 backend.
         void setWriteSizes(uint32_t minWriteSize, uint32_t maxWriteSize)
@@ -206,6 +209,11 @@ namespace ut
         }
 
     protected:
+        bool randomBytes(uint8_t *buf, size_t length) override
+        {
+            return !failRandomBytes && Abr::BackupCore::randomBytes(buf, length);
+        }
+
         Handle createFile(const std::string &fullName, bool partialWrite) override
         {
             if (!partialWrite && m_repo.has(fullName)) {

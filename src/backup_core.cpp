@@ -267,8 +267,10 @@ bool Abr::BackupCore::create(const std::string &path, const std::string &name,
         }
 
         // Generate random data encryption key and IV for AES-256-GCM
-        RAND_bytes(m_cryptoKey, sizeof(m_cryptoKey));
-        RAND_bytes(m_cryptoIV, sizeof(m_cryptoIV));
+        if (!randomBytes(m_cryptoKey, sizeof(m_cryptoKey)) || !randomBytes(m_cryptoIV, sizeof(m_cryptoIV))) {
+            std::cerr << "Failed to generate the data encryption key: the random source gave no data" << std::endl;
+            return false;
+        }
 
         if (!wrapEncryptionKey(m_cryptoKey, sizeof(m_cryptoKey), encryptionKey, m_encryptedKey, m_cryptoIV)) {
             std::cerr << "Failed to wrap encryption key" << std::endl;
@@ -381,6 +383,11 @@ int Abr::BackupCore::encryptData(const void *input, int inlen, void *output, int
     EVP_CIPHER_CTX_free(ctx);
 
     return (rv == 1) ? finalLen : 0;
+}
+
+bool Abr::BackupCore::randomBytes(uint8_t *buf, size_t length)
+{
+    return RAND_bytes(buf, static_cast<int>(length)) == 1;
 }
 
 bool Abr::BackupCore::reserveDataBuffer()
