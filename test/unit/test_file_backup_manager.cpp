@@ -875,6 +875,40 @@ namespace
         }
     }
 
+    TEST_F(FileBackupManagerTest, ADeleteThatStopsAtTheDataLeavesNoListedBackup)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+        ASSERT_NO_FATAL_FAILURE(writeBackup(manager, ut::patternBuffer(0x1000, 0x1000)));
+
+        // A folder that holds a file stands in for a data file that cannot be removed
+        const fs::path data = tempDir.path() / kPath / (kName + Abr::DATA_FILE_EXT);
+        fs::remove(data);
+        fs::create_directories(data / "held");
+
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(manager->deleteBackup(kPath, kName));
+
+        std::vector<std::string> backups;
+        EXPECT_TRUE(manager->listBackups(kPath, backups));
+        EXPECT_TRUE(backups.empty());
+    }
+
+    TEST_F(FileBackupManagerTest, ADeleteThatCannotRemoveTheIndexKeepsTheData)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+        ASSERT_NO_FATAL_FAILURE(writeBackup(manager, ut::patternBuffer(0x1000, 0x1000)));
+
+        const fs::path index = tempDir.path() / kPath / (kName + Abr::INDEX_FILE_EXT);
+        fs::remove(index);
+        fs::create_directories(index / "held");
+
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(manager->deleteBackup(kPath, kName));
+        EXPECT_TRUE(fs::exists(tempDir.path() / kPath / (kName + Abr::DATA_FILE_EXT)));
+    }
+
     TEST_F(FileBackupManagerTest, DeleteFailsWhenThereIsNothingToDelete)
     {
         auto manager = openManager();

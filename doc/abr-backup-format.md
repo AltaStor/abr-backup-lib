@@ -66,7 +66,8 @@ On S3 that string is the object key.
   An existing repository folder more permissive than `0750` is refused, or tightened when the caller asked for the
   folder to be set up.
   On Windows the folder ACL decides access instead.
-- **Delete.** Deleting a backup removes `.abrd`, `.abri` and `.abrm` by name.
+- **Delete.** Deleting a backup removes `.abri`, `.abrd` and `.abrm` by name, in this order.
+  While the index cannot be removed, for example under Object Lock, the other files are kept.
   It does not need a readable index, so it also cleans up the leftovers of an interrupted run.
   On S3 it also aborts any pending multipart upload of the data object.
 

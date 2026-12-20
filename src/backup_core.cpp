@@ -1154,18 +1154,19 @@ bool Abr::RestoreCore::checkDataRange(uint32_t rangeIndex, std::vector<char> &te
 bool Abr::RestoreCore::remove()
 {
     close();
-    
-    std::string fullPath = join_backup_path(m_path, m_name) + Abr::DATA_FILE_EXT;
 
-    if (!deleteFile(fullPath)) {
-        std::cerr << "Failed to delete data file " << fullPath << std::endl;
-        return false;
-    }
-
-    fullPath = join_backup_path(m_path, m_name) + Abr::INDEX_FILE_EXT;
+    // The index goes first, as in deleteBackup(): what is left when the data stays behind is not listed as a backup
+    std::string fullPath = join_backup_path(m_path, m_name) + Abr::INDEX_FILE_EXT;
 
     if (!deleteFile(fullPath)) {
         std::cerr << "Failed to delete index file " << fullPath << std::endl;
+        return false;
+    }
+
+    fullPath = join_backup_path(m_path, m_name) + Abr::DATA_FILE_EXT;
+
+    if (!deleteFile(fullPath)) {
+        std::cerr << "Failed to delete data file " << fullPath << std::endl;
         return false;
     }
 

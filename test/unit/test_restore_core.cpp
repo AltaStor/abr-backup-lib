@@ -614,8 +614,8 @@ namespace
         EXPECT_FALSE(restore->remove());
         EXPECT_TRUE(cerr.contains("Failed to delete index file")) << cerr.text();
 
-        // The data file went first, so what is left is an index without data.
-        EXPECT_FALSE(repo.has(dataFile()));
+        // The index goes first, so the backup is still whole.
+        EXPECT_TRUE(repo.has(dataFile()));
         repo.failDeleteOf.clear();
     }
 

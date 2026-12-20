@@ -587,7 +587,9 @@ bool Abr::FileBackupManager::deleteBackup(const std::string &path, const std::st
     bool found = false;
     bool ok = true;
 
-    for (const char *ext : { Abr::DATA_FILE_EXT, Abr::INDEX_FILE_EXT, Abr::META_FILE_EXT }) {
+    // The index goes first, and the rest only after it: without its index a backup is no longer listed, so a removal
+    // that stops halfway never leaves one that opens and fails at its first read.
+    for (const char *ext : { Abr::INDEX_FILE_EXT, Abr::DATA_FILE_EXT, Abr::META_FILE_EXT }) {
         fs::path filePath = basePath + ext;
 
         std::error_code ec;
@@ -597,6 +599,10 @@ bool Abr::FileBackupManager::deleteBackup(const std::string &path, const std::st
 
         found = true;
         ok = removeRepositoryFile(filePath) && ok;
+
+        if (!ok && ext == Abr::INDEX_FILE_EXT) {
+            break;
+        }
     }
 
     if (!found) {

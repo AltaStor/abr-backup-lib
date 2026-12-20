@@ -966,11 +966,15 @@ bool Abr::S3BackupManager::deleteFile(const std::string &path)
 
 bool Abr::S3BackupManager::deleteBackup(const std::string &path, const std::string &name)
 {
-
     std::string baseName = join_backup_path(path, name);
 
+    // The index goes first, and the rest only after it: without its index a backup is no longer listed, so a removal
+    // that stops halfway, or one that Object Lock refuses, never leaves one that opens and fails at its first read.
+    if (!deleteFile(baseName + Abr::INDEX_FILE_EXT)) {
+        return false;
+    }
+
     bool dataDeleted = deleteFile(baseName + Abr::DATA_FILE_EXT);
-    bool indexDeleted = deleteFile(baseName + Abr::INDEX_FILE_EXT);
     bool metaDataDeleted = deleteFile(baseName + Abr::META_FILE_EXT);
 
     // A run that died mid upload leaves a multipart upload of the data object
@@ -979,7 +983,7 @@ bool Abr::S3BackupManager::deleteBackup(const std::string &path, const std::stri
     // with nothing left to reach it by.
     bool uploadsAborted = abortPendingUploads(baseName + Abr::DATA_FILE_EXT);
 
-    return dataDeleted && indexDeleted && metaDataDeleted && uploadsAborted;
+    return dataDeleted && metaDataDeleted && uploadsAborted;
 }
 
 //
