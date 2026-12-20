@@ -224,7 +224,7 @@ namespace ut
             return new MemoryHandle{ fullName, &m_repo };
         }
 
-        bool writeFile(Handle hFile, void *pDataBuf, uint32_t dataLength) override
+        bool writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength) override
         {
             auto *handle = static_cast<MemoryHandle *>(hFile);
 

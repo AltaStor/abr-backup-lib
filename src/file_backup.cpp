@@ -56,7 +56,7 @@ namespace Abr
     protected:
         Handle createFile(const std::string &fullName, bool partialWrite) override;
 
-        bool writeFile(Handle hFile, void *pDataBuf, uint32_t dataLength) override;
+        bool writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength) override;
 
         bool closeFile(Handle hFile, bool bDelete = false) override;
 
@@ -669,7 +669,7 @@ Handle Abr::FileBackup::createFile(const std::string &fullName, bool partialWrit
     return pFile;
 }
 
-bool Abr::FileBackup::writeFile(Handle hFile, void *pDataBuf, uint32_t dataLength)
+bool Abr::FileBackup::writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength)
 {
     WriteFileHandle *pFile = static_cast<WriteFileHandle*>(hFile);
 
@@ -680,7 +680,7 @@ bool Abr::FileBackup::writeFile(Handle hFile, void *pDataBuf, uint32_t dataLengt
     // A failed write leaves the stream without a position, so its state tells, and errno why. The stream may also
     // fail here on data an earlier call left in its buffer.
     errno = 0;
-    pFile->write(static_cast<const char *>(pDataBuf), dataLength);
+    pFile->write(static_cast<const char *>(pDataBuf), static_cast<std::streamsize>(dataLength));
 
     if (!*pFile) {
         std::cerr << "Error: writing " << dataLength << " bytes to '" << pFile->m_filename << "' failed: "

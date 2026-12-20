@@ -39,6 +39,7 @@ add_executable(abr_unit_tests
     test_backup_manager_factory.cpp
     test_immutability.cpp
     test_chain_decoder.cpp
+    test_s3_part_plan.cpp
 )
 
 target_include_directories(abr_unit_tests

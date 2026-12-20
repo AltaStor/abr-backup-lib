@@ -243,7 +243,10 @@ A backup becomes visible atomically, through its index:
 1. Create the index object, failing if it already exists, and the data object.
    On S3 the data object is a multipart upload.
 2. Stream chunks into the data object.
-   On S3 they are buffered into parts of 5 to 8 MB.
+   On S3 they are buffered into parts. S3 takes 10,000 of them in one upload, so their size is planned from the size of
+   the disk: up to about 47 GiB every part is 5 to 8 MiB, and for a larger disk each part is a little larger than the
+   one before it, at most 5 GiB.
+   A disk over 47 TiB does not fit into one upload and is refused before anything is written.
 3. Close the data object.
    On S3 this completes the multipart upload.
 4. Only then write the whole index, header and records, in one write, and close it.

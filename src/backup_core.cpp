@@ -176,10 +176,6 @@ std::string join_backup_path(const std::string &path, const std::string &name)
 
 Abr::BackupCore::~BackupCore()
 {
-    if (m_dataBuf) {
-        delete[] m_dataBuf;
-    }
-
     // Nothing may be left over here: the file operations needed to remove it are
     // pure virtual, so the derived destructor is the last place that can clean up
     // and it is required to have called discardPartialBackup().
@@ -287,13 +283,9 @@ bool Abr::BackupCore::create(const std::string &path, const std::string &name,
     m_info.orig_data_size = 0;
     m_info.stored_data_size = 0;
     
-    if (m_maxWriteSize) {
-        m_dataBuf = new char[m_maxWriteSize];
-        if (!m_dataBuf) {
-            std::cerr << "Failed to allocate data buffer of size " << m_maxWriteSize << std::endl;
-            return false;
-        }
-        m_dataBufLength = 0;
+    m_dataBufLength = 0;
+    if (m_maxWriteSize && !reserveDataBuffer()) {
+        return false;
     }
 
     // Create index file
@@ -389,6 +381,40 @@ int Abr::BackupCore::encryptData(const void *input, int inlen, void *output, int
     EVP_CIPHER_CTX_free(ctx);
 
     return (rv == 1) ? finalLen : 0;
+}
+
+bool Abr::BackupCore::reserveDataBuffer()
+{
+    if (m_dataBufSize >= m_maxWriteSize) {
+        return true;
+    }
+
+    // Grows ahead of the need, so that write sizes that rise a little each time do not take a new buffer each time.
+    // The old one goes first: it is empty, and the two need not fit in memory together.
+    const uint64_t size = std::max(m_maxWriteSize, m_dataBufSize + m_dataBufSize / 4);
+    m_dataBuf.reset();
+    m_dataBufSize = 0;
+
+    m_dataBuf.reset(new (std::nothrow) char[size]);
+    if (!m_dataBuf) {
+        std::cerr << "Failed to allocate data buffer of size " << size << std::endl;
+        return false;
+    }
+    m_dataBufSize = size;
+
+    return true;
+}
+
+bool Abr::BackupCore::flushDataBuffer()
+{
+    if (!writeFile(m_hDataFile, m_dataBuf.get(), m_dataBufLength)) {
+        return false;
+    }
+
+    m_dataFileLength += m_dataBufLength;
+    m_dataBufLength = 0;
+
+    return true;
 }
 
 bool Abr::BackupCore::saveDataRange(void *pDataBuf, uint32_t dataLength, uint64_t origOffset)
@@ -509,12 +535,14 @@ bool Abr::BackupCore::saveDataRange(void *pDataBuf, uint32_t dataLength, uint64_
         if (m_minWriteSize) {
             // buffered write
             while (remaining) {
-                uint32_t lenToCopy = remaining;
-                if (m_dataBufLength + lenToCopy > m_maxWriteSize) {
-                    lenToCopy = m_maxWriteSize - m_dataBufLength;
+                if (m_dataBufLength == 0 && !reserveDataBuffer()) {
+                    return false;
                 }
 
-                memcpy(m_dataBuf + m_dataBufLength, bufPtr, lenToCopy);
+                const auto lenToCopy = static_cast<uint32_t>(
+                    std::min<uint64_t>(remaining, m_maxWriteSize - m_dataBufLength));
+
+                memcpy(m_dataBuf.get() + m_dataBufLength, bufPtr, lenToCopy);
                 m_dataBufLength += lenToCopy;
 
                 remaining -= lenToCopy;
@@ -524,12 +552,9 @@ bool Abr::BackupCore::saveDataRange(void *pDataBuf, uint32_t dataLength, uint64_
                     continue;
                 }
 
-                if (!writeFile(m_hDataFile, m_dataBuf, m_dataBufLength)) {
+                if (!flushDataBuffer()) {
                     return false;
                 }
-
-                m_dataFileLength += m_dataBufLength;
-                m_dataBufLength = 0;
             }
         } else {
             // direct write
@@ -563,14 +588,11 @@ bool Abr::BackupCore::finalizeBackup(bool abort)
 
     if (m_minWriteSize && m_dataBufLength) {
         // write the last part of the data
-        if (!writeFile(m_hDataFile, m_dataBuf, m_dataBufLength)) {
+        if (!flushDataBuffer()) {
             std::cerr << "Failed to write the last data chunk of backup '" << m_name << "'!\n";
             discardPartialBackup();
             return false;
         }
-
-        m_dataFileLength += m_dataBufLength;
-        m_dataBufLength = 0;
     }
 
     // The data file has to be closed before the index that points into it is

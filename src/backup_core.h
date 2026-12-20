@@ -58,7 +58,7 @@ namespace Abr
 
         virtual Handle createFile(const std::string &fullName, bool partialWrite) = 0;
 
-        virtual bool writeFile(Handle hFile, void *pDataBuf, uint32_t dataLength) = 0;
+        virtual bool writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength) = 0;
 
         virtual bool closeFile(Handle hFile, bool bDelete = false) = 0;
 
@@ -72,20 +72,30 @@ namespace Abr
 
         int encryptData(const void *input, int inlen, void *output, int outlen, uint64_t offset);
 
+    private:
+        // Makes the data buffer hold m_maxWriteSize. Called only while the buffer is empty.
+        bool reserveDataBuffer();
+
+        // Writes what the data buffer holds to the data file
+        bool flushDataBuffer();
+
     protected:
         std::shared_ptr<IBackupManager> m_pManager;
         BackupInfo m_info;
 
-        uint32_t m_minWriteSize = 0;
-        uint32_t m_maxWriteSize = 0;
+        // The data file is written in pieces of m_minWriteSize to m_maxWriteSize, or chunk by chunk when they are 0.
+        // writeFile() may change them for the piece that follows.
+        uint64_t m_minWriteSize = 0;
+        uint64_t m_maxWriteSize = 0;
 
         std::string m_path;
         std::string m_name;
 
         std::vector<Abr::IndexRecord> m_indexRecords;
 
-        char *m_dataBuf = nullptr; // buffer for data chunk, it have to be m_maxWriteSize in size
-        uint32_t m_dataBufLength = 0;
+        std::unique_ptr<char[]> m_dataBuf; // buffer for data chunks, at least m_maxWriteSize in size
+        uint64_t m_dataBufSize = 0;
+        uint64_t m_dataBufLength = 0;
 
         Handle m_hIndexFile = nullptr; // handle of the index file
     

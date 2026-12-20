@@ -7,6 +7,7 @@
 #include "s3_backup.h"
 #include "abr_backup_format.h"
 #include "backup_core.h"
+#include "s3_part_plan.h"
 
 #include <algorithm>
 #include <chrono>
@@ -58,8 +59,7 @@ namespace Abr
             : Abr::BackupCore(pManager)
             , m_retention(retention)
         {
-            m_minWriteSize = 0x500000; // 5 MB
-            m_maxWriteSize = 0x800000; // 8 MB
+            setPartSize(1);
         }
 
         ~S3Backup() override
@@ -70,16 +70,29 @@ namespace Abr
             discardPartialBackup();
         }
 
+        bool create(const std::string &path, const std::string &name,
+             const Abr::BackupInfo &info, const std::string encryptionKey = "") override;
+
     protected:
         Handle createFile(const std::string &fullName, bool partialWrite) override;
 
-        bool writeFile(Handle hFile, void *pDataBuf, uint32_t dataLength) override;
+        bool writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength) override;
 
         bool closeFile(Handle hFile, bool bDelete = false) override;
 
         bool deleteFile(const std::string &fullName) override;
 
     private:
+        // Has the core collect as much data as the part with this number takes
+        void setPartSize(int number)
+        {
+            m_minWriteSize = m_partPlan.size(number);
+            m_maxWriteSize = m_minWriteSize + S3PartPlan::kPartRoom;
+        }
+
+        // How large each part of the data file is, made from the disk's size when the backup is created
+        S3PartPlan m_partPlan;
+
         // The Object Lock retention every object of this backup is written
         // with, as S3BackupManager::createBackup() resolved it. Empty when the
         // backup asked for no immutability of its own.
@@ -1205,16 +1218,38 @@ Handle Abr::S3Backup::createFile(const std::string &fullName, bool partialWrite)
     return pFile;
 }
 
-bool Abr::S3Backup::writeFile(Handle hFile, void *pDataBuf, uint32_t dataLength)
+bool Abr::S3Backup::create(const std::string &path, const std::string &name,
+     const Abr::BackupInfo &info, const std::string encryptionKey)
+{
+    // Refused before anything is uploaded: such a backup could fail at its last part, after days of transfer.
+    if (info.sectorSize && (info.sectors > S3PartPlan::largestDisk() / info.sectorSize
+                            || !S3PartPlan::make(info.sectors * info.sectorSize, m_partPlan))) {
+        std::cerr << "The disk is too large for a backup in S3 storage: its data file is one upload of at most "
+                  << S3PartPlan::kMaxParts << " parts of 5 GiB, which holds a disk of up to "
+                  << S3PartPlan::largestDisk() / (S3PartPlan::kMiB * 1024 * 1024) << " TiB" << std::endl;
+        return false;
+    }
+    setPartSize(1);
+
+    return Abr::BackupCore::create(path, name, info, encryptionKey);
+}
+
+bool Abr::S3Backup::writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength)
 {
     S3FileHandle *pFile = static_cast<S3FileHandle*>(hFile);
     auto pClient = static_cast<S3BackupManager*>(&*m_pManager)->getS3Client();
 
-    auto data = Aws::MakeShared<Aws::StringStream>("PutObjectBuffer", 
-            std::stringstream::in | std::stringstream::out | std::stringstream::binary);
-    data->write(reinterpret_cast<char*>(pDataBuf), dataLength);
+    // The request reads straight from the caller's buffer, which may be gigabytes large
+    Aws::Utils::Stream::PreallocatedStreamBuf streambuf(static_cast<unsigned char*>(pDataBuf), dataLength);
+    auto data = Aws::MakeShared<Aws::IOStream>("PutObjectBuffer", &streambuf);
 
     if (pFile->m_isMultiPart) {
+        if (pFile->m_nextPartNumber > S3PartPlan::kMaxParts) {
+            std::cerr << "Error: the data of '" << pFile->m_filename << "' does not fit into the "
+                      << S3PartPlan::kMaxParts << " parts S3 takes in one upload" << std::endl;
+            return false;
+        }
+
         // It's a large multipart file
         Aws::S3::Model::UploadPartRequest request;
         request.SetBucket(m_pManager->getFolder());
@@ -1234,6 +1269,8 @@ bool Abr::S3Backup::writeFile(Handle hFile, void *pDataBuf, uint32_t dataLength)
         part.SetPartNumber(request.GetPartNumber());
         part.SetETag(outcome.GetResult().GetETag());
         pFile->m_parts.push_back(part);
+
+        setPartSize(pFile->m_nextPartNumber);
     } else {
         // It's a single part write file
         Aws::S3::Model::PutObjectRequest request;

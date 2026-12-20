@@ -97,7 +97,10 @@ encryption algorithm, full/incremental).
   bucket via the AWS SDK for C++. Supports a custom endpoint, region,
   credentials/profile, path-style addressing, and TLS verification
   toggling; can create the bucket if missing and cleans up any multipart
-  uploads left behind by an interrupted run. With a region or an endpoint
+  uploads left behind by an interrupted run. A data file is one multipart
+  upload, whose parts are sized from the disk so that the 10,000 that S3
+  takes hold it; a part is kept in memory until it is sent, and small
+  backups of large disks keep small parts. A disk over 47 TiB is refused. With a region or an endpoint
   named, the client does not ask the EC2 instance metadata service for a
   region, a question that outside EC2 only waits for a timeout.
 
