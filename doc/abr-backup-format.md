@@ -62,6 +62,7 @@ On S3 that string is the object key.
 - **Naming.** The base name plus `.abrd` must fit in 3519 bytes, the size of the name list in the index header.
   Longer names are refused when the backup is created.
 - **No overwrite.** Creating a backup fails if its index already exists, on both backends.
+  On S3 it also fails if its data object exists, or if the storage does not answer whether one of them does.
 - **File backend permissions (POSIX).** Folders are created as `0750` and files as `0640`.
   An existing repository folder more permissive than `0750` is refused, or tightened when the caller asked for the
   folder to be set up.

@@ -155,7 +155,8 @@ GoogleTest-based tests that exercise the library's internals directly
 - `test_file_backup_manager.cpp` — the file backend: folder
   initialization/permissions, listing, backup lifecycle, and metadata.
 - `test_s3_backup_manager.cpp` — the S3 backend, against an S3 storage in
-  memory: deleting names that hold only metadata, and earlier versions.
+  memory: deleting names that hold only metadata, and earlier versions;
+  creating a backup under a name that is taken or cannot be checked.
 - `test_backup_manager_factory.cpp` — `createBackupManager` mode
   dispatch and error handling.
 - `test_chain_decoder.cpp` — the chain plan, and `ChainDecoder` in both

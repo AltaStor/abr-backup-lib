@@ -42,6 +42,12 @@ namespace ut
         // The bucket keeps the earlier versions of an object that is written again
         bool versioned = false;
 
+        // Refuses HEAD and GET requests of objects, as for credentials that may only write and list
+        bool readsDenied = false;
+
+        // How many of the next HEAD requests of a key fail, as while the storage is overloaded
+        std::map<std::string, int> failingHeads;
+
         // Puts the newest version of an object under Object Lock, so that it cannot be deleted
         void hold(const std::string &key)
         {
@@ -73,6 +79,9 @@ namespace ut
                 } else if (method == HttpMethod::HTTP_GET && query.count("uploads")) {
                     response->SetResponseCode(HttpResponseCode::OK);
                     writeBody(*response, "<ListMultipartUploadsResult/>");
+                } else if (method == HttpMethod::HTTP_GET && query.count("list-type")) {
+                    const auto prefix = query.find("prefix");
+                    list(prefix == query.end() ? "" : prefix->second.c_str(), *response);
                 } else {
                     refuse(*request, *response);
                 }
@@ -83,6 +92,18 @@ namespace ut
 
             if (method == HttpMethod::HTTP_PUT && query.empty()) {
                 put(key, *request, *response);
+            } else if (method == HttpMethod::HTTP_POST && query.count("uploads")) {
+                // An upload stores nothing before it is completed, which these tests do not need
+                response->SetResponseCode(HttpResponseCode::OK);
+                writeBody(*response, "<InitiateMultipartUploadResult><UploadId>upload</UploadId>"
+                                     "</InitiateMultipartUploadResult>");
+            } else if (method == HttpMethod::HTTP_DELETE && query.count("uploadId")) {
+                response->SetResponseCode(HttpResponseCode::NO_CONTENT);
+            } else if (method == HttpMethod::HTTP_HEAD && failingHeads[key] > 0) {
+                --failingHeads[key];
+                fail(*response, HttpResponseCode::SERVICE_UNAVAILABLE, "SlowDown");
+            } else if (readsDenied && (method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD)) {
+                fail(*response, HttpResponseCode::FORBIDDEN, "AccessDenied");
             } else if ((method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD) && query.empty()) {
                 get(key, *response);
             } else if (method == HttpMethod::HTTP_DELETE) {
@@ -159,6 +180,18 @@ namespace ut
                 response.AddHeader("x-amz-version-id", newest.id.c_str());
             }
             writeBody(response, newest.body);
+        }
+
+        void list(const std::string &prefix, Response &response) const
+        {
+            std::string contents;
+            for (const auto &object : m_objects) {
+                if (object.first.compare(0, prefix.size(), prefix) == 0 && !object.second.back().deleteMarker) {
+                    contents += "<Contents><Key>" + object.first + "</Key></Contents>";
+                }
+            }
+            response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+            writeBody(response, "<ListBucketResult>" + contents + "</ListBucketResult>");
         }
 
         // Without a version ID, versioning only hides the object behind a delete marker, as S3 does

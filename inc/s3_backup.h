@@ -146,7 +146,9 @@ namespace Abr
         bool updateRetentionUntil(const std::string &path, const std::string &name,
                      ImmutabilityMode mode, int64_t retainUntil) override;
 
-        bool isExistingFile(const std::string &path) const;
+        // Answers whether a name is free for a new object, which would overwrite the one stored under it.
+        // Only a storage that says there is no such object makes it free: a request that fails does not.
+        bool isFreeName(const std::string &path) const;
 
         // Deletes the newest version of an object, the only one in a bucket without versioning.
         // A failed run takes back what it wrote with it, so an earlier version is kept and is there again.

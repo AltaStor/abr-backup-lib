@@ -630,7 +630,7 @@ bool Abr::S3BackupManager::ensureBucket()
     return false;
 }
 
-bool Abr::S3BackupManager::isExistingFile(const std::string &path) const
+bool Abr::S3BackupManager::isFreeName(const std::string &path) const
 {
     if (path.empty()) {
         std::cerr << "Backup name is empty" << std::endl;
@@ -640,10 +640,42 @@ bool Abr::S3BackupManager::isExistingFile(const std::string &path) const
     Aws::S3::Model::HeadObjectRequest request;
     request.SetBucket(getFolder());
     request.SetKey(path);
-    
-    Aws::S3::Model::HeadObjectOutcome outcome = m_s3_client->HeadObject(request);
 
-    return outcome.IsSuccess();
+    bool exists = false;
+    auto outcome = m_s3_client->HeadObject(request);
+
+    if (outcome.IsSuccess()) {
+        exists = true;
+    } else if (outcome.GetError().GetResponseCode() == Aws::Http::HttpResponseCode::FORBIDDEN) {
+        // Credentials that may write but not read get this for every object, and the listing tells them instead.
+        // An object comes before all others that its key is a prefix of.
+        Aws::S3::Model::ListObjectsV2Request listRequest;
+        listRequest.WithBucket(getFolder()).WithPrefix(path).WithMaxKeys(1);
+
+        auto listOutcome = m_s3_client->ListObjectsV2(listRequest);
+        if (!listOutcome.IsSuccess()) {
+            std::cerr << "Error: cannot check whether '" << path << "' already exists: "
+                      << listOutcome.GetError().GetMessage() << std::endl;
+            return false;
+        }
+
+        const auto &objects = listOutcome.GetResult().GetContents();
+        exists = !objects.empty() && objects.front().GetKey() == path;
+    } else if (outcome.GetError().GetResponseCode() != Aws::Http::HttpResponseCode::NOT_FOUND) {
+        // An answer to a HEAD request has no text to report, only its status
+        const auto &err = outcome.GetError();
+        std::cerr << "Error: cannot check whether '" << path << "' already exists: "
+                  << (err.GetResponseCode() == Aws::Http::HttpResponseCode::REQUEST_NOT_MADE
+                          ? std::string(err.GetMessage())
+                          : "HTTP status " + std::to_string(static_cast<int>(err.GetResponseCode())))
+                  << std::endl;
+        return false;
+    }
+
+    if (exists) {
+        std::cerr << "File '" << path << "' already exists!\n";
+    }
+    return !exists;
 }
 
 bool Abr::S3BackupManager::listBackups(const std::string &path, std::vector<std::string> &backups)
@@ -1224,8 +1256,7 @@ Handle Abr::S3Backup::createFile(const std::string &fullName, bool partialWrite)
         return nullptr;
     }
 
-    if (static_cast<S3BackupManager*>(&*m_pManager)->isExistingFile(fullName)) {
-        std::cerr << "File '" << fullName << "' already exists!\n";
+    if (!static_cast<S3BackupManager*>(&*m_pManager)->isFreeName(fullName)) {
         delete pFile;
         return nullptr;
     }

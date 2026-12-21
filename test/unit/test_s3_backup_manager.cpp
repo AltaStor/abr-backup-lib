@@ -3,6 +3,7 @@
 //
 // Tests for Abr::S3BackupManager, against an S3 storage in memory
 //
+// They check what a removal deletes, and that a new backup never takes the place of a stored one.
 // A name may hold only a metadata blob, such as the manifest of a VM next to the backups of its disks.
 // Deleting it has to work without the index and the data that a backup of a disk has.
 //
@@ -65,6 +66,24 @@ namespace
             std::ostringstream out;
             EXPECT_TRUE(manager->loadMetaData(kPath, name, out));
             return out.str();
+        }
+
+        // A backup of a disk without data, which is an index and an empty data object
+        bool writeBackup(const std::string &name)
+        {
+            Abr::BackupInfo info = {};
+            info.sectors = 0x1000;
+            info.sectorSize = 512;
+            info.phySectorSize = 512;
+
+            std::shared_ptr<Abr::IBackup> backup;
+            return manager->createBackup(kPath, name, info, backup) && backup->finalizeBackup();
+        }
+
+        bool isStored(const std::string &name) const
+        {
+            return storage->versionsOf(kPath + "/" + name + Abr::INDEX_FILE_EXT) == 1 &&
+                   storage->versionsOf(kPath + "/" + name + Abr::DATA_FILE_EXT) == 1;
         }
 
         static std::string metaDataKey(const std::string &name)
@@ -160,5 +179,44 @@ namespace
         EXPECT_TRUE(manager->deleteFile(metaDataKey(kName)));
 
         EXPECT_EQ(loadMetaData(kName), "earlier");
+    }
+
+    TEST_F(S3BackupManagerTest, CreateRefusesANameThatIsTaken)
+    {
+        ASSERT_TRUE(writeBackup("disk"));
+
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(writeBackup("disk"));
+
+        EXPECT_TRUE(cerr.contains("already exists")) << cerr.text();
+        EXPECT_TRUE(isStored("disk"));
+    }
+
+    TEST_F(S3BackupManagerTest, CreateKeepsTheBackupUnderANameThatCannotBeChecked)
+    {
+        ASSERT_TRUE(writeBackup("disk"));
+
+        // Every attempt of the first check fails, and the storage answers again right after it.
+        // The run used to go on, and its cleanup deleted the index of the backup that was there.
+        storage->failingHeads[kPath + "/disk" + Abr::INDEX_FILE_EXT] = 3;
+
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(writeBackup("disk"));
+
+        EXPECT_TRUE(cerr.contains("already exists: HTTP status 503")) << cerr.text();
+        EXPECT_TRUE(isStored("disk"));
+    }
+
+    TEST_F(S3BackupManagerTest, CreateFindsTakenNamesWithoutTheRightToRead)
+    {
+        ASSERT_TRUE(writeBackup("disk-2"));
+        storage->readsDenied = true;
+
+        EXPECT_TRUE(writeBackup("disk"));
+
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(writeBackup("disk"));
+        EXPECT_TRUE(cerr.contains("already exists")) << cerr.text();
+        EXPECT_TRUE(isStored("disk"));
     }
 }
