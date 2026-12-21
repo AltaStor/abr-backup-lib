@@ -21,7 +21,6 @@
 #include <iterator>
 #include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,8 +42,11 @@ namespace ut
         // The bucket keeps the earlier versions of an object that is written again
         bool versioned = false;
 
-        // Keys under Object Lock: their versions cannot be deleted
-        std::set<std::string> held;
+        // Puts the newest version of an object under Object Lock, so that it cannot be deleted
+        void hold(const std::string &key)
+        {
+            m_objects.at(key).back().held = true;
+        }
 
         size_t versionsOf(const std::string &key) const
         {
@@ -98,6 +100,7 @@ namespace ut
             std::string id;
             std::string body;
             bool deleteMarker = false;
+            bool held = false;
         };
 
         // The answer to a HEAD request never has a body
@@ -163,14 +166,17 @@ namespace ut
         {
             if (versioned && versionId.empty()) {
                 add(key, "", true);
-            } else if (held.count(key)) {
-                fail(response, Aws::Http::HttpResponseCode::FORBIDDEN, "AccessDenied");
-                return;
             } else if (const auto object = m_objects.find(key); object != m_objects.end()) {
                 auto &versions = object->second;
-                versions.erase(std::remove_if(versions.begin(), versions.end(),
-                                              [&](const Version &version) { return version.id == versionId; }),
-                               versions.end());
+                const auto version = std::find_if(versions.begin(), versions.end(),
+                                                  [&](const Version &item) { return item.id == versionId; });
+                if (version != versions.end() && version->held) {
+                    fail(response, Aws::Http::HttpResponseCode::FORBIDDEN, "AccessDenied");
+                    return;
+                }
+                if (version != versions.end()) {
+                    versions.erase(version);
+                }
                 if (versions.empty()) {
                     m_objects.erase(object);
                 }

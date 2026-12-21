@@ -920,8 +920,12 @@ Abr::MetaDataPresence Abr::S3BackupManager::metaDataPresence(const std::string &
     return MetaDataPresence::UNKNOWN;
 }
 
-bool Abr::S3BackupManager::deleteFile(const std::string &path)
+bool Abr::S3BackupManager::deleteFile(const std::string &path, std::string *pVersionId)
 {
+    if (pVersionId) {
+        pVersionId->clear();
+    }
+
     Aws::String versionId;
     Aws::S3::Model::HeadObjectRequest request;
     request.SetBucket(m_folder);
@@ -932,6 +936,9 @@ bool Abr::S3BackupManager::deleteFile(const std::string &path)
     if (outcome.IsSuccess()) {
         // Object exists, get its version id if versioning is enabled
         versionId = outcome.GetResult().GetVersionId();
+        if (pVersionId) {
+            *pVersionId = versionId;
+        }
     } else {
         auto err = outcome.GetError();
         if (err.GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND) {
@@ -964,18 +971,41 @@ bool Abr::S3BackupManager::deleteFile(const std::string &path)
     return false;
 }
 
+bool Abr::S3BackupManager::deleteFileWithVersions(const std::string &path)
+{
+    std::string previous;
+
+    while (true) {
+        std::string versionId;
+        if (!deleteFile(path, &versionId)) {
+            return false;
+        }
+        if (versionId.empty()) {
+            return true;
+        }
+        // Asking again would never end with a storage that keeps what it says it deleted
+        if (versionId == previous) {
+            std::cerr << "Error: version " << versionId << " of '" << path << "' is still there after its deletion"
+                      << std::endl;
+            return false;
+        }
+        previous = versionId;
+    }
+}
+
 bool Abr::S3BackupManager::deleteBackup(const std::string &path, const std::string &name)
 {
     std::string baseName = join_backup_path(path, name);
 
     // The index goes first, and the rest only after it: without its index a backup is no longer listed, so a removal
     // that stops halfway, or one that Object Lock refuses, never leaves one that opens and fails at its first read.
-    if (!deleteFile(baseName + Abr::INDEX_FILE_EXT)) {
+    if (!deleteFileWithVersions(baseName + Abr::INDEX_FILE_EXT)) {
         return false;
     }
 
-    bool dataDeleted = deleteFile(baseName + Abr::DATA_FILE_EXT);
-    bool metaDataDeleted = deleteFile(baseName + Abr::META_FILE_EXT);
+    // Metadata may be saved again under the same name, so a versioned bucket can hold several versions of it
+    bool dataDeleted = deleteFileWithVersions(baseName + Abr::DATA_FILE_EXT);
+    bool metaDataDeleted = deleteFileWithVersions(baseName + Abr::META_FILE_EXT);
 
     // A run that died mid upload leaves a multipart upload of the data object
     // pending. Its parts are stored and billed while the object itself does not

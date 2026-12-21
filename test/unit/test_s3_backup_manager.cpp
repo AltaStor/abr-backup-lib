@@ -67,9 +67,14 @@ namespace
             return out.str();
         }
 
+        static std::string metaDataKey(const std::string &name)
+        {
+            return kPath + "/" + name + Abr::META_FILE_EXT;
+        }
+
         size_t metaDataVersions(const std::string &name) const
         {
-            return storage->versionsOf(kPath + "/" + name + Abr::META_FILE_EXT);
+            return storage->versionsOf(metaDataKey(name));
         }
 
         static std::unique_ptr<Abr::AwsSdkGuard> sdk;
@@ -103,29 +108,57 @@ namespace
         EXPECT_EQ(metaDataVersions(kName), 0u);
     }
 
-    // Disabled until it is fixed: only the newest version is removed, so the one before it takes its place
-    TEST_F(S3BackupManagerTest, DISABLED_DeleteRemovesMetadataSavedMoreThanOnce)
+    TEST_F(S3BackupManagerTest, DeleteRemovesMetadataSavedMoreThanOnce)
     {
         storage->versioned = true;
-        ASSERT_NO_FATAL_FAILURE(saveMetaData(kName, "first"));
-        ASSERT_NO_FATAL_FAILURE(saveMetaData(kName, "second"));
-        ASSERT_EQ(metaDataVersions(kName), 2u);
+        for (const char *text : { "first", "second", "third" }) {
+            ASSERT_NO_FATAL_FAILURE(saveMetaData(kName, text));
+        }
+        ASSERT_EQ(metaDataVersions(kName), 3u);
 
         EXPECT_TRUE(manager->deleteBackup(kPath, kName));
 
         EXPECT_EQ(manager->metaDataPresence(kPath, kName), Abr::MetaDataPresence::ABSENT);
+        EXPECT_EQ(metaDataVersions(kName), 0u);
     }
 
     TEST_F(S3BackupManagerTest, DeleteFailsWhileObjectLockHoldsMetadataWithoutABackup)
     {
         storage->versioned = true;
-        storage->held.insert(kPath + "/" + kName + Abr::META_FILE_EXT);
         ASSERT_NO_FATAL_FAILURE(saveMetaData(kName, "metadata"));
+        storage->hold(metaDataKey(kName));
 
         ut::CerrCapture cerr;
         EXPECT_FALSE(manager->deleteBackup(kPath, kName));
 
         EXPECT_TRUE(cerr.contains("AccessDenied")) << cerr.text();
         EXPECT_EQ(loadMetaData(kName), "metadata");
+    }
+
+    TEST_F(S3BackupManagerTest, DeleteFailsWhileObjectLockHoldsAnEarlierVersion)
+    {
+        storage->versioned = true;
+        ASSERT_NO_FATAL_FAILURE(saveMetaData(kName, "held"));
+        storage->hold(metaDataKey(kName));
+        ASSERT_NO_FATAL_FAILURE(saveMetaData(kName, "newer"));
+
+        // The name still holds metadata, so its removal must not be reported as done
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(manager->deleteBackup(kPath, kName));
+
+        EXPECT_TRUE(cerr.contains("AccessDenied")) << cerr.text();
+        EXPECT_EQ(loadMetaData(kName), "held");
+    }
+
+    TEST_F(S3BackupManagerTest, DeleteFileTakesBackOnlyTheNewestVersion)
+    {
+        storage->versioned = true;
+        ASSERT_NO_FATAL_FAILURE(saveMetaData(kName, "earlier"));
+        ASSERT_NO_FATAL_FAILURE(saveMetaData(kName, "newest"));
+
+        // A failed run cleans up with this call, and what was there before it has to survive
+        EXPECT_TRUE(manager->deleteFile(metaDataKey(kName)));
+
+        EXPECT_EQ(loadMetaData(kName), "earlier");
     }
 }

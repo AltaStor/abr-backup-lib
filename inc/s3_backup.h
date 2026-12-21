@@ -148,7 +148,10 @@ namespace Abr
 
         bool isExistingFile(const std::string &path) const;
 
-        bool deleteFile(const std::string &path);
+        // Deletes the newest version of an object, the only one in a bucket without versioning.
+        // A failed run takes back what it wrote with it, so an earlier version is kept and is there again.
+        // pVersionId gets the ID of the deleted version, and is empty when there was no object or it had no ID.
+        bool deleteFile(const std::string &path, std::string *pVersionId = nullptr);
 
         Aws::S3::S3Client *getS3Client() {
             return m_s3_client;
@@ -236,6 +239,10 @@ namespace Abr
         // the caller guessed. Returns false when an immutability mode or a
         // retention period was requested that the bucket does not deliver.
         bool checkImmutability();
+
+        // Deletes an object with its earlier versions, so that none of them takes its place.
+        // Fails at a version that cannot be deleted, such as one that Object Lock still holds.
+        bool deleteFileWithVersions(const std::string &path);
 
         // Aborts every multipart upload still pending for the given key, so that
         // the parts a run interrupted mid upload left behind are released.

@@ -70,6 +70,9 @@ On S3 that string is the object key.
   While the index cannot be removed, for example under Object Lock, the other files are kept.
   It does not need a readable index, so it also cleans up the leftovers of an interrupted run.
   On S3 it also aborts any pending multipart upload of the data object.
+  In a versioned bucket it deletes the earlier versions of the three objects as well, since metadata that was saved
+  more than once would otherwise come back.
+  It fails while Object Lock holds one of these versions.
 
 ## Index file (.abri)
 
