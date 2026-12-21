@@ -875,6 +875,38 @@ namespace
         }
     }
 
+    TEST_F(FileBackupManagerTest, DeleteRemovesMetadataWithoutABackup)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+        ASSERT_NO_FATAL_FAILURE(writeBackup(manager, ut::patternBuffer(0x1000, 0x1000)));
+
+        // The manifest of a VM is such a name: it lies next to the backups of its disks and has no index or data
+        std::istringstream in("metadata");
+        ASSERT_TRUE(manager->saveMetaData(kPath, "manifest", in));
+
+        EXPECT_TRUE(manager->deleteBackup(kPath, "manifest"));
+
+        EXPECT_EQ(manager->metaDataPresence(kPath, "manifest"), Abr::MetaDataPresence::ABSENT);
+        EXPECT_TRUE(fs::exists(tempDir.path() / kPath / (kName + Abr::INDEX_FILE_EXT)));
+        EXPECT_TRUE(fs::exists(tempDir.path() / kPath / (kName + Abr::DATA_FILE_EXT)));
+    }
+
+    TEST_F(FileBackupManagerTest, DeleteFailsWhenMetadataWithoutABackupCannotBeRemoved)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        // A folder that holds a file stands in for a metadata file that cannot be removed
+        const fs::path metadata = tempDir.path() / kPath / (kName + Abr::META_FILE_EXT);
+        fs::create_directories(metadata / "held");
+
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(manager->deleteBackup(kPath, kName));
+        EXPECT_TRUE(cerr.contains("Failed to remove backup")) << cerr.text();
+        EXPECT_TRUE(fs::exists(metadata));
+    }
+
     TEST_F(FileBackupManagerTest, ADeleteThatStopsAtTheDataLeavesNoListedBackup)
     {
         auto manager = openManager();

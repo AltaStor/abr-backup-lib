@@ -154,6 +154,8 @@ GoogleTest-based tests that exercise the library's internals directly
   material, authentication-tag verification, and tamper detection.
 - `test_file_backup_manager.cpp` — the file backend: folder
   initialization/permissions, listing, backup lifecycle, and metadata.
+- `test_s3_backup_manager.cpp` — the S3 backend, against an S3 storage in
+  memory: deleting a name that holds only metadata.
 - `test_backup_manager_factory.cpp` — `createBackupManager` mode
   dispatch and error handling.
 - `test_chain_decoder.cpp` — the chain plan, and `ChainDecoder` in both
