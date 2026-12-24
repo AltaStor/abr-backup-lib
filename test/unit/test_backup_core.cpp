@@ -833,6 +833,48 @@ namespace
         EXPECT_EQ(backup.findNonEmptyBlockLength(buf.data(), buf.size(), 0x1000), 0x1800u);
     }
 
+    TEST_F(BlockScanTest, OneByteOfDataIsFoundAtEveryPositionOfABlock)
+    {
+        // A block taken for empty is left out of the backup, so a single byte has to be enough, wherever it is.
+        constexpr uint32_t blockSize = 0x1000;
+        std::vector<uint8_t> buf(blockSize, 0);
+
+        for (uint32_t position = 0; position < blockSize; position++) {
+            for (uint8_t value : { 0x01, 0x80 }) {
+                buf[position] = value;
+
+                ASSERT_EQ(backup.findEmptyBlockLength(buf.data(), blockSize, blockSize), 0u)
+                    << "byte " << position << " holds " << int(value);
+                ASSERT_EQ(backup.findNonEmptyBlockLength(buf.data(), blockSize, blockSize), blockSize)
+                    << "byte " << position << " holds " << int(value);
+            }
+            buf[position] = 0;
+        }
+    }
+
+    TEST_F(BlockScanTest, AShortRangeIsScannedToItsEndAndNoFurther)
+    {
+        // The last block of a range can be of any length and start at any address.
+        // It lies between bytes that hold data, which must not count as its own.
+        for (uint32_t start = 0; start < 8; start++) {
+            for (uint32_t length = 1; length <= 24; length++) {
+                std::vector<uint8_t> buf(start + length + 8, 0xFF);
+                uint8_t *range = buf.data() + start;
+                memset(range, 0, length);
+
+                ASSERT_EQ(backup.findNonEmptyBlockLength(range, length, 0x1000), 0u)
+                    << length << " empty bytes from address " << start;
+
+                for (uint32_t position = 0; position < length; position++) {
+                    range[position] = 1;
+                    ASSERT_EQ(backup.findNonEmptyBlockLength(range, length, 0x1000), length)
+                        << "byte " << position << " of " << length << " from address " << start;
+                    range[position] = 0;
+                }
+            }
+        }
+    }
+
     //
     // saveDataRange() consumes findEmptyBlockLength() + findNonEmptyBlockLength()
     // bytes per iteration, and gives up the rest of the range when the pair

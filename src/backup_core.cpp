@@ -776,11 +776,20 @@ bool Abr::BackupCore::finalizeBackup(bool abort)
     return true;
 }
 
-// Scan up to `count` bytes for any non-zero byte. Reads 8 bytes at a time but
-// never past `count`, so it is safe even when count is not 8-aligned or smaller
-// than a block.
+// Tell whether any of `count` bytes is not zero.
+// Compares 8 bytes at a time, and the rest one by one when `count` is not a multiple of 8, so it never reads past it.
+// The buffer needs no alignment.
 inline bool blockHasData(const uint8_t *buf, uint32_t count)
 {
+    uint64_t word;
+
+    for (; count >= sizeof(word); count -= sizeof(word), buf += sizeof(word)) {
+        memcpy(&word, buf, sizeof(word));
+        if (word != 0) {
+            return true;
+        }
+    }
+
     for (; count && *buf == 0; count--, buf++) {}
 
     return count != 0;
