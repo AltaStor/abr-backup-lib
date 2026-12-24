@@ -60,6 +60,9 @@ The public interface lives in [inc/abr_backup.h](inc/abr_backup.h):
   - `getDataRanges(ranges)` — enumerate the stored (non-zero) ranges.
   - `loadDataRange(rangeIndex, buf, length, offset)` — read data back.
   - `checkDataRange(rangeIndex, tempBuf)` — verify a chunk's checksum.
+  - `keyCheck()` — whether the key given to `openBackup` is the key of
+    the backup. A backup opens with a wrong key too, so that its header and
+    its checksums can be read; its data stays closed.
   - `close()` / `remove()`.
 - `Abr::createBackupManager(mode, params)` — factory that builds an
   `IBackupManager`; `mode` is `"file"` ([inc/file_backup.h](inc/file_backup.h))
@@ -86,6 +89,12 @@ read as one disk through [inc/abr_chain.h](inc/abr_chain.h):
 `BackupInfo` describes the image being backed up (sector size, physical
 sector size, sector count, chunk alignment/size bounds, compression level,
 encryption algorithm, full/incremental).
+
+The key given to `createBackup` protects a random data key of the backup. It
+goes through Argon2id (64 MiB, 3 passes) with a salt of the backup, so a guess
+of it is slow and serves one backup only. Encrypted backups written before
+this derivation existed are still read; `BackupInfo::keyWrap` tells the two
+apart. See [doc/abr-backup-format.md](doc/abr-backup-format.md#encryption).
 
 ## Storage backends
 
@@ -121,7 +130,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j
 ```
 
-Dependencies: AWS SDK for C++ (`core`, `s3`), OpenSSL, Zstd, and Crc32c.
+Dependencies: AWS SDK for C++ (`core`, `s3`), OpenSSL 3.2 or newer (for
+Argon2id), Zstd, and Crc32c.
 Crc32c is resolved in order: an installed CMake package, a plain system
 library, and finally the bundled [third_party/crc32c](third_party/crc32c)
 submodule built from source (the `crc32c` static library only — its own
@@ -151,7 +161,10 @@ GoogleTest-based tests that exercise the library's internals directly
 - `test_compression.cpp` — Zstd compression round-trips at every
   supported level, shrinks compressible data, and detects corruption.
 - `test_encryption.cpp` — AES-256-GCM round-trips, per-backup key
-  material, authentication-tag verification, and tamper detection.
+  material, authentication-tag verification, and tamper detection; the key
+  derivation and wrapping against plain OpenSSL calls and a vector of
+  the reference Argon2, a wrong key told on opening, and backups with
+  the older key protection.
 - `test_file_backup_manager.cpp` — the file backend: folder
   initialization/permissions, listing, backup lifecycle, and metadata.
 - `test_s3_backup_manager.cpp` — the S3 backend, against an S3 storage in

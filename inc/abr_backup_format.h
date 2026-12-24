@@ -18,7 +18,17 @@ namespace Abr
     const uint32_t INDEX_FILE_HEADER_SIZE = 4096;
     const uint32_t INDEX_FILE_RECORD_SIZE = 32;
     const uint32_t INDEX_FILE_MAX_FILES = 256;
-    
+
+    // Costs of the Argon2id key derivation that new encrypted backups are written with: the memory in MiB and
+    // the passes over it.
+    // A reader takes the costs from the header of the backup, so that they can be raised without a new format.
+    const uint16_t KEY_DERIVATION_MEMORY = 64;
+    const uint8_t KEY_DERIVATION_PASSES = 3;
+
+    // The highest costs a reader accepts, so that a damaged or hostile header cannot take a host's memory.
+    const uint16_t KEY_DERIVATION_MAX_MEMORY = 1024;
+    const uint8_t KEY_DERIVATION_MAX_PASSES = 16;
+
     // Records are written to storage byte for byte, so every field starts out zeroed, the reserved bytes included.
     struct IndexRecord
     {
@@ -74,19 +84,27 @@ namespace Abr
         uint32_t data_file_names_offset; // offset of data file names from the beginning of the header
 
         uint8_t incremental : 1; // 0 - full, 1 - incremental (changed blocks only)
-        uint8_t reserved0 : 7; // must be zeroed
+        uint8_t key_wrap : 1; // how encryption_key is encrypted: 0 - AES-256-CTR with SHA-256 of the secret,
+                              // 1 - AES-256-GCM with an Argon2id key of the secret
+        uint8_t reserved0 : 6; // must be zeroed
 
-        uint8_t reserved[11]; // must be zeroed
+        uint8_t key_passes; // Argon2id passes (if key_wrap is 1)
+
+        uint16_t key_memory; // Argon2id memory in MiB (if key_wrap is 1)
+
+        uint8_t reserved[8]; // must be zeroed
 
         uint8_t encryption_key[32]; // encrypted key for data blocks (if encryption is used)
 
-        uint8_t encryption_iv[16]; // random initial vector for encryption
+        uint8_t encryption_iv[16]; // random initial vector for encryption, also the Argon2id salt
 
         uint64_t orig_data_size; // total size of the original data in bytes
 
         uint64_t stored_data_size; // total size of the stored and optionally compressed data in bytes
 
-        uint8_t reserved1[448]; // must be zeroed
+        uint8_t encryption_key_tag[16]; // AES-GCM tag of encryption_key (if key_wrap is 1)
+
+        uint8_t reserved1[432]; // must be zeroed
 
         uint8_t data_file_names[3520]; // zero terminated list of data file names (UFT-8)
     };

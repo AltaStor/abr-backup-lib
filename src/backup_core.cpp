@@ -13,7 +13,10 @@
 #include <assert.h>
 #include <zstd.h>
 #include <openssl/aes.h>
+#include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/kdf.h>
+#include <openssl/params.h>
 #include <openssl/rand.h>
 #include <openssl/err.h>
 #include "crc32c/crc32c.h"
@@ -49,7 +52,11 @@ static void makeChunkNonce(const uint8_t iv[16], uint64_t offset, uint8_t nonce[
     }
 }
 
-static bool deriveEncryptionKey(const std::string &password, uint8_t derivedKey[32])
+// The data key of a backup is stored wrapped with a key made from the secret the caller gives.
+// Backups written before the key derivation was added made it with one SHA-256 of the secret and wrapped with
+// AES-256-CTR, which has no way to tell a wrong secret.
+// They are still read that way, and no backup is written that way any more.
+static bool hashSecret(const std::string &password, uint8_t derivedKey[32])
 {
     unsigned int digestLen = 0;
 
@@ -61,62 +68,11 @@ static bool deriveEncryptionKey(const std::string &password, uint8_t derivedKey[
     return digestLen == 32;
 }
 
-static bool wrapEncryptionKey(const uint8_t *key, size_t keyLen, const std::string &password,
-                              uint8_t *wrappedKey, uint8_t *iv)
+static bool unwrapHashedKey(const uint8_t *wrappedKey, size_t keyLen, const std::string &password,
+                            uint8_t *key, const uint8_t *iv)
 {
     uint8_t derivedKey[32] = {};
-    if (!deriveEncryptionKey(password, derivedKey)) {
-        return false;
-    }
-
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    if (!ctx) {
-        return false;
-    }
-
-    int rv = 0;
-    int len = 0;
-    int finalLen = 0;
-
-    rv = EVP_EncryptInit_ex(ctx, EVP_aes_256_ctr(), nullptr, nullptr, nullptr);
-    if (rv != 1) {
-        EVP_CIPHER_CTX_free(ctx);
-        return false;
-    }
-
-    rv = EVP_CIPHER_CTX_set_padding(ctx, 0);
-    if (rv != 1) {
-        EVP_CIPHER_CTX_free(ctx);
-        return false;
-    }
-
-    rv = EVP_EncryptInit_ex(ctx, nullptr, nullptr, derivedKey, iv);
-    if (rv != 1) {
-        EVP_CIPHER_CTX_free(ctx);
-        return false;
-    }
-
-    rv = EVP_EncryptUpdate(ctx, wrappedKey, &len, key, static_cast<int>(keyLen));
-    if (rv != 1) {
-        EVP_CIPHER_CTX_free(ctx);
-        return false;
-    }
-
-    rv = EVP_EncryptFinal_ex(ctx, wrappedKey + len, &finalLen);
-    if (rv != 1) {
-        EVP_CIPHER_CTX_free(ctx);
-        return false;
-    }
-
-    EVP_CIPHER_CTX_free(ctx);
-    return true;
-}
-
-static bool unwrapEncryptionKey(const uint8_t *wrappedKey, size_t keyLen, const std::string &password,
-                                uint8_t *key, const uint8_t *iv)
-{
-    uint8_t derivedKey[32] = {};
-    if (!deriveEncryptionKey(password, derivedKey)) {
+    if (!hashSecret(password, derivedKey)) {
         return false;
     }
 
@@ -161,6 +117,106 @@ static bool unwrapEncryptionKey(const uint8_t *wrappedKey, size_t keyLen, const 
 
     EVP_CIPHER_CTX_free(ctx);
     return true;
+}
+
+// New backups make the wrapping key with Argon2id, salted with the IV of the backup.
+// A guess of the secret then costs the memory and the passes the header names, and it has to be made again for
+// every backup, where one SHA-256 let billions of guesses a second be tried on all backups at once.
+// One lane is used: the number of lanes changes the key, and OpenSSL computes them one after another unless
+// the program sets up its thread pool.
+static bool deriveWrappingKey(const std::string &password, const uint8_t salt[16], uint32_t memoryMib,
+                              uint32_t passes, uint8_t derivedKey[32])
+{
+    EVP_KDF *kdf = EVP_KDF_fetch(nullptr, "ARGON2ID", nullptr);
+    if (!kdf) {
+        std::cerr << "The OpenSSL library in use has no Argon2id key derivation" << std::endl;
+        return false;
+    }
+
+    EVP_KDF_CTX *ctx = EVP_KDF_CTX_new(kdf);
+    EVP_KDF_free(kdf);
+    if (!ctx) {
+        return false;
+    }
+
+    uint32_t memoryKib = memoryMib * 1024;
+    uint32_t lanes = 1;
+
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PASSWORD, const_cast<char*>(password.data()),
+                                          password.size()),
+        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, const_cast<uint8_t*>(salt), 16),
+        OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_MEMCOST, &memoryKib),
+        OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ITER, &passes),
+        OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_LANES, &lanes),
+        OSSL_PARAM_construct_end()
+    };
+
+    const int rv = EVP_KDF_derive(ctx, derivedKey, 32, params);
+    EVP_KDF_CTX_free(ctx);
+
+    if (rv != 1) {
+        std::cerr << "Failed to derive the key that protects the data key: Argon2id with " << memoryMib
+                  << " MiB of memory did not run" << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// Wraps the data key with AES-256-GCM under the derived key.
+// The nonce is the first 12 bytes of the IV of the backup: the derived key is used for this one encryption only,
+// and the chunks, whose nonces start from the same bytes, are encrypted with another key.
+// The tag is what tells a wrong secret from the right one when the backup is opened.
+static bool wrapDataKey(const uint8_t key[32], const uint8_t derivedKey[32], const uint8_t iv[16],
+                        uint8_t wrappedKey[32], uint8_t tag[16])
+{
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        return false;
+    }
+
+    int len = 0;
+    int finalLen = 0;
+
+    const bool wrapped = EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, kGcmNonceLength, nullptr) == 1
+        && EVP_EncryptInit_ex(ctx, nullptr, nullptr, derivedKey, iv) == 1
+        && EVP_EncryptUpdate(ctx, wrappedKey, &len, key, 32) == 1
+        && EVP_EncryptFinal_ex(ctx, wrappedKey + len, &finalLen) == 1
+        && len + finalLen == 32
+        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag) == 1;
+
+    EVP_CIPHER_CTX_free(ctx);
+    return wrapped;
+}
+
+// Unwraps the data key. matches tells whether the tag accepted the derived key, so a wrong secret is told apart
+// from a failure of the library, which returns false.
+static bool unwrapDataKey(const uint8_t wrappedKey[32], const uint8_t tag[16], const uint8_t derivedKey[32],
+                          const uint8_t iv[16], uint8_t key[32], bool &matches)
+{
+    matches = false;
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        return false;
+    }
+
+    int len = 0;
+    int finalLen = 0;
+
+    const bool ready = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, kGcmNonceLength, nullptr) == 1
+        && EVP_DecryptInit_ex(ctx, nullptr, nullptr, derivedKey, iv) == 1
+        && EVP_DecryptUpdate(ctx, key, &len, wrappedKey, 32) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, const_cast<uint8_t*>(tag)) == 1;
+
+    if (ready) {
+        matches = EVP_DecryptFinal_ex(ctx, key + len, &finalLen) == 1 && len + finalLen == 32;
+    }
+
+    EVP_CIPHER_CTX_free(ctx);
+    return ready;
 }
 
 std::string join_backup_path(const std::string &path, const std::string &name)
@@ -272,7 +328,13 @@ bool Abr::BackupCore::create(const std::string &path, const std::string &name,
             return false;
         }
 
-        if (!wrapEncryptionKey(m_cryptoKey, sizeof(m_cryptoKey), encryptionKey, m_encryptedKey, m_cryptoIV)) {
+        uint8_t derivedKey[32] = {};
+        const bool wrapped = deriveWrappingKey(encryptionKey, m_cryptoIV, Abr::KEY_DERIVATION_MEMORY,
+                                               Abr::KEY_DERIVATION_PASSES, derivedKey)
+            && wrapDataKey(m_cryptoKey, derivedKey, m_cryptoIV, m_encryptedKey, m_encryptedKeyTag);
+        OPENSSL_cleanse(derivedKey, sizeof(derivedKey));
+
+        if (!wrapped) {
             std::cerr << "Failed to wrap encryption key" << std::endl;
             return false;
         }
@@ -281,6 +343,7 @@ bool Abr::BackupCore::create(const std::string &path, const std::string &name,
     m_path = path;
     m_name = name;
     m_info = info;
+    m_info.keyWrap = info.encryption ? Abr::KEY_WRAP_ARGON2ID : Abr::KEY_WRAP_SHA256;
 
     m_info.orig_data_size = 0;
     m_info.stored_data_size = 0;
@@ -644,7 +707,11 @@ bool Abr::BackupCore::finalizeBackup(bool abort)
     pHeader->stored_data_size = m_info.stored_data_size;
 
     if (m_info.encryption) {
+        pHeader->key_wrap = 1;
+        pHeader->key_memory = Abr::KEY_DERIVATION_MEMORY;
+        pHeader->key_passes = Abr::KEY_DERIVATION_PASSES;
         memcpy(pHeader->encryption_key, m_encryptedKey, sizeof(m_encryptedKey));
+        memcpy(pHeader->encryption_key_tag, m_encryptedKeyTag, sizeof(m_encryptedKeyTag));
         memcpy(pHeader->encryption_iv, m_cryptoIV, sizeof(m_cryptoIV));
     }
  
@@ -821,6 +888,33 @@ bool Abr::RestoreCore::readHeader(Handle hIndexFile, const std::string &indexPat
         return false;
     }
 
+    // A bit no writer of this version sets says that the backup holds something this version cannot read.
+    // It is refused here, since reading on would return wrong data or blame the key.
+    if (indexHeader.reserved0) {
+        std::cerr << "The backup in file " << indexPath << " was written by a newer version of the software: "
+                  << "its header has flags this version does not know" << std::endl;
+        return false;
+    }
+
+    m_info.keyWrap = indexHeader.key_wrap ? Abr::KEY_WRAP_ARGON2ID : Abr::KEY_WRAP_SHA256;
+
+    if (indexHeader.key_wrap) {
+        if (!m_info.encryption) {
+            std::cerr << "Invalid key protection in file " << indexPath << ": the backup is not encrypted"
+                      << std::endl;
+            return false;
+        }
+        if (indexHeader.key_memory == 0 || indexHeader.key_memory > Abr::KEY_DERIVATION_MAX_MEMORY
+            || indexHeader.key_passes == 0 || indexHeader.key_passes > Abr::KEY_DERIVATION_MAX_PASSES) {
+            std::cerr << "Unsupported key derivation costs in file " << indexPath << ": "
+                      << indexHeader.key_memory << " MiB of memory and "
+                      << static_cast<int>(indexHeader.key_passes) << " passes, this version takes up to "
+                      << Abr::KEY_DERIVATION_MAX_MEMORY << " MiB and "
+                      << static_cast<int>(Abr::KEY_DERIVATION_MAX_PASSES) << " passes" << std::endl;
+            return false;
+        }
+    }
+
     m_info.sectors = indexHeader.image_size / m_info.sectorSize;
 
     return true;
@@ -860,14 +954,36 @@ bool Abr::RestoreCore::open(const std::string &path, const std::string &name, co
         return false;
     }
 
+    m_keyCheck = KeyCheck::NOT_CHECKED;
+
     if (m_info.encryption) {
         memcpy(m_cryptoIV, indexHeader.encryption_iv, sizeof(m_cryptoIV));
         memset(m_cryptoKey, 0, sizeof(m_cryptoKey));
 
-        if (!decryptionKey.empty()) {
-            // Unwrap the encryption key using the provided decryption key
-            if (!unwrapEncryptionKey(indexHeader.encryption_key, sizeof(indexHeader.encryption_key),
-                                    decryptionKey, m_cryptoKey, m_cryptoIV)) {
+        if (!decryptionKey.empty() && indexHeader.key_wrap) {
+            uint8_t derivedKey[32] = {};
+            bool matches = false;
+            const bool unwrapped = deriveWrappingKey(decryptionKey, m_cryptoIV, indexHeader.key_memory,
+                                                     indexHeader.key_passes, derivedKey)
+                && unwrapDataKey(indexHeader.encryption_key, indexHeader.encryption_key_tag, derivedKey,
+                                 m_cryptoIV, m_cryptoKey, matches);
+            OPENSSL_cleanse(derivedKey, sizeof(derivedKey));
+
+            if (!unwrapped) {
+                std::cerr << "Failed to unwrap encryption key" << std::endl;
+                closeFile(hIndexFile);
+                return false;
+            }
+
+            // A backup opened with a wrong key stays open, as a backup with the older key protection does:
+            // its header and its checksums are still worth reading. Its data key stays unset, so no chunk decrypts.
+            if (!matches) {
+                memset(m_cryptoKey, 0, sizeof(m_cryptoKey));
+            }
+            m_keyCheck = matches ? KeyCheck::MATCHES : KeyCheck::DOES_NOT_MATCH;
+        } else if (!decryptionKey.empty()) {
+            if (!unwrapHashedKey(indexHeader.encryption_key, sizeof(indexHeader.encryption_key),
+                                 decryptionKey, m_cryptoKey, m_cryptoIV)) {
                 std::cerr << "Failed to unwrap encryption key" << std::endl;
                 closeFile(hIndexFile);
                 return false;
@@ -1036,6 +1152,13 @@ bool Abr::RestoreCore::loadDataRange(uint32_t rangeIndex, void *pDataBuf, uint32
 
     if (offset > record.orig_length || length > record.orig_length - offset) {
         std::cerr << "Invalid data len " << length << " and offset " << offset << " for index " << rangeIndex << "!\n";
+        return false;
+    }
+
+    // The header already refused the key, so there is nothing to try on the chunk
+    if (m_info.encryption && m_keyCheck == KeyCheck::DOES_NOT_MATCH) {
+        std::cerr << "Failed to decrypt backup chunk " << rangeIndex << ": the key given is not the key of the backup"
+                  << std::endl;
         return false;
     }
 

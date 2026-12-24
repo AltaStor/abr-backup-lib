@@ -111,13 +111,16 @@ offset 4096    +------------------------------+  <- index_offset
 | 40 | 4 | `min_data_block` | Minimum data block size the writer was given. `0` means no minimum. It raises the zero-block detection granularity, described below. |
 | 44 | 4 | `max_data_block` | Maximum original length of a chunk. `0` means no limit. Restore uses it as its read buffer size, falling back to 4 MiB when it is zero. |
 | 48 | 4 | `data_file_names_offset` | Offset of `data_file_names` from the start of the header, which is `576`. |
-| 52 | 1 | flags | Bit 0 is `incremental`: `0` means full, `1` means incremental. Bits 1 to 7 are reserved and must be zero. |
-| 53 | 11 | `reserved` | Must be zero. |
+| 52 | 1 | flags | Bit 0 is `incremental`: `0` means full, `1` means incremental. Bit 1 is `key_wrap`: how `encryption_key` is wrapped, `1` in every encrypted backup written today and `0` in older ones and in unencrypted ones. Bits 2 to 7 are reserved and must be zero; readers refuse a backup that has one of them set. |
+| 53 | 1 | `key_passes` | Argon2id passes of the key derivation, when `key_wrap = 1`. Otherwise zero. Writers store `3`, readers accept `1` to `16`. |
+| 54 | 2 | `key_memory` | Argon2id memory of the key derivation in MiB, when `key_wrap = 1`. Otherwise zero. Writers store `64`, readers accept `1` to `1024`. |
+| 56 | 8 | `reserved` | Must be zero. |
 | 64 | 32 | `encryption_key` | The wrapped data encryption key, when `encryption = 1`. Otherwise zero. See [Encryption](#encryption). |
-| 96 | 16 | `encryption_iv` | Random IV of this backup, when `encryption = 1`. Otherwise zero. |
+| 96 | 16 | `encryption_iv` | Random IV of this backup, when `encryption = 1`. Otherwise zero. With `key_wrap = 1` it is also the salt of the key derivation. |
 | 112 | 8 | `orig_data_size` | Sum of `orig_length` over all records, which is the bytes of data the backup holds. Statistics only. |
 | 120 | 8 | `stored_data_size` | Sum of `chunk_length` over all records, which equals the size of the data file. It counts the bytes after compression and encryption, GCM tags included. Statistics only. |
-| 128 | 448 | `reserved1` | Must be zero. |
+| 128 | 16 | `encryption_key_tag` | AES-GCM tag of `encryption_key`, when `key_wrap = 1`. Otherwise zero. |
+| 144 | 432 | `reserved1` | Must be zero. |
 | 576 | 3520 | `data_file_names` | List of NUL-terminated UTF-8 data file names. Today it always holds one entry, `<name>.abrd`, and the rest is zero. |
 
 ### IndexRecord (32 bytes)
@@ -189,9 +192,19 @@ user's secret (`--key`).
 ### At backup creation
 
 1. Generate a random 32-byte **DEK** and a random 16-byte **IV** (OpenSSL `RAND_bytes`).
-2. Derive the key encryption key: `KEK = SHA-256(secret)`, where the secret is taken as raw bytes.
-3. Wrap the key: `encryption_key = AES-256-CTR(KEK, IV, DEK)`, a 32-byte ciphertext with no tag.
-4. Store `encryption_key` and `IV` in the index header.
+2. Derive the key encryption key: `KEK = Argon2id(secret, salt = IV)`, 32 bytes.
+   The secret is taken as raw bytes and the salt is all 16 bytes of the IV.
+   Argon2id is version 1.3 as in RFC 9106, with one lane, no secret value and no associated data.
+   Its memory is `key_memory` MiB and its passes are `key_passes`: 64 MiB and 3 passes today.
+3. Wrap the key: `encryption_key, encryption_key_tag = AES-256-GCM(KEK, nonce, DEK)`.
+   The nonce is bytes 0 to 11 of the IV, and no additional authenticated data is used.
+   The result is a 32-byte ciphertext and a 16-byte tag.
+4. Store `encryption_key`, `encryption_key_tag`, the IV, `key_memory` and `key_passes` in the index header, and set
+   the `key_wrap` flag.
+
+A guess of the secret costs one Argon2id run with that memory, and the salt makes the run worth nothing for any other
+backup.
+The KEK encrypts nothing but this one DEK, so its nonce is never used twice.
 
 ### Per chunk
 
@@ -208,10 +221,34 @@ Across backups they are unique because every backup has its own DEK.
 
 ### On restore
 
-The reader computes the KEK from the secret it was given, unwraps the DEK with AES-256-CTR, and decrypts each chunk,
-which checks its GCM tag.
-The format holds no key check value, so a wrong secret yields a wrong DEK without any error at unwrap time.
-The tools therefore decrypt the first chunk up front and refuse a key that fails it, before any target is opened.
+The reader derives the KEK from the secret it was given, with the costs the header names, and unwraps the DEK.
+The tag of the wrapped key tells whether the secret is the right one, also for a backup that stored no chunk.
+A wrong secret is not a failure to open the backup: its header and its checksums can still be read, and every
+attempt to decrypt a chunk is refused.
+The tools refuse a wrong key before any target is opened.
+
+The costs come from a header that whoever can write to the repository can change.
+A reader therefore refuses, before it derives anything, a header that asks for more than 1024 MiB or more than
+16 passes, or for none.
+Changed costs, a changed IV or a changed wrapped key give another KEK or fail the tag, and read as a wrong secret.
+
+### Backups with the older key protection
+
+Encrypted backups written before the `key_wrap` flag existed have it at `0`, with `key_passes`, `key_memory` and
+`encryption_key_tag` zero, which is what the reserved bytes held.
+Readers still restore them; no writer produces them any more.
+
+1. `KEK = SHA-256(secret)`, where the secret is taken as raw bytes.
+2. `DEK = AES-256-CTR(KEK, IV, encryption_key)`, with all 16 bytes of the IV as the initial counter block and no tag.
+
+Such a header holds no key check value, so a wrong secret yields a wrong DEK without any error at unwrap time.
+The tools decrypt the first chunk up front and refuse a key that fails it, before any target is opened.
+A backup of this kind that stored no chunk gives a key nothing to be tried on.
+
+One SHA-256 has no salt and no work factor, so the secret of these backups can be guessed at the speed of the hash,
+for all of them at once.
+They keep that weakness for as long as they are stored: copying a chain with `copy` writes a new backup with
+the current protection.
 
 ## Integrity
 
@@ -226,7 +263,7 @@ The tools therefore decrypt the first chunk up front and refuse a key that fails
 All checksums are CRC32C (Castagnoli).
 Readers check every one of them; a stored `0` is checked like any other value, never read as "not recorded".
 The CRCs detect accidental corruption only.
-The index carries no MAC, so only the chunk contents are authenticated.
+The index carries no MAC, so only the chunk contents and the wrapped data key are authenticated.
 
 ## Full and incremental backups
 
@@ -285,7 +322,8 @@ Readers report the retention found on the `.abri` object as the backup's retenti
 1. Read the first 4096 bytes of `<name>.abri`.
    Check the signature, `version == 1` and `header_crc32c`.
 2. Validate `sector_size` (512 or 4096), `compression` (22 or less) and `encryption` (1 or less).
-   If the backup is encrypted, unwrap the DEK.
+   Refuse a header with a reserved flag set, or with `key_wrap` set and no encryption or costs outside the limits.
+   If the backup is encrypted, unwrap the DEK the way `key_wrap` says.
 3. Read `index_count × 32` bytes at `index_offset`, and check `index_crc32c` when there are records.
    Refuse the backup if any record has a `file_id` other than `0`.
 4. Open `<name>.abrd`.
@@ -299,10 +337,12 @@ Readers report the retention found on the `.abri` object as the backup's retenti
   big-endian host.
   A big-endian or differently packed implementation must serialise field by field at the offsets above.
 - **The GCM nonce is 12 bytes.**
-  Bytes 12 to 15 of `encryption_iv` take part in key wrapping, which uses the full 16-byte CTR counter, but not in
-  chunk encryption.
-- **Key derivation is a single unsalted SHA-256** of the secret, with no work factor.
-  The secret should be a high-entropy key rather than a human password.
+  Bytes 12 to 15 of `encryption_iv` are part of the Argon2id salt but of no nonce.
+  In a backup with the older key protection they are the end of the 16-byte CTR counter block.
+- **Older encrypted backups derive their key with a single unsalted SHA-256** of the secret, with no work factor.
+  See [Backups with the older key protection](#backups-with-the-older-key-protection).
+- **The key derivation needs memory.**
+  Opening an encrypted backup with its key takes 64 MiB for a fraction of a second, once per backup of a chain.
 - **Multi-file support is reserved but unused.**
   `file_id`, the `data_file_names` list and `INDEX_FILE_MAX_FILES = 256` anticipate a backup split across several
   data files.
@@ -313,6 +353,10 @@ Readers report the retention found on the `.abri` object as the backup's retenti
 - **Versioning.** Readers accept exactly version 1.
   Any change to the layout or the meaning of an existing field needs a new version number.
   New optional data can use the reserved areas, which writers zero today.
+  The key protection was added this way, with a flag and three fields in reserved bytes.
+  A reader older than the flag does not look at it: it unwraps the DEK the older way, gets a wrong one, and reports
+  that the key does not decrypt the backup.
+  Readers from the flag on refuse a header with a reserved flag set, so that the next addition is told as such.
 
 ## Source references
 

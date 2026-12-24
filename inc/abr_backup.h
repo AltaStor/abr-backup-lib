@@ -18,6 +18,19 @@ namespace Abr
         COMPLIANCE = 2
     };
 
+    // How the data key of an encrypted backup is protected by the key its caller gives
+    enum KeyWrap : uint8_t {
+        KEY_WRAP_SHA256 = 0, // AES-256-CTR with one SHA-256 of the key, which only older backups have
+        KEY_WRAP_ARGON2ID = 1 // AES-256-GCM with an Argon2id key, which also tells a wrong key when a backup is opened
+    };
+
+    // What opening a backup found out about the key it was given
+    enum class KeyCheck {
+        NOT_CHECKED, // nothing to check, or the backup is one that tells a wrong key only where a chunk is decrypted
+        MATCHES,
+        DOES_NOT_MATCH
+    };
+
     struct BackupInfo {
         uint64_t sectors; // total number of sectors in the original data
 
@@ -34,6 +47,10 @@ namespace Abr
         uint8_t compression; // 0 - none, 1-9 - Zstd compression level for the backup data
 
         uint8_t encryption; // 0 - none, 1 - AES-256-GCM encryption  
+
+        // How the data key of an encrypted backup is protected, a KeyWrap value.
+        // The library sets it: a new backup always gets KEY_WRAP_ARGON2ID, whatever the caller asks for.
+        uint8_t keyWrap;
 
         // 0 - full, 1 - incremental. An incremental holds only the blocks that
         // changed since its parent, so it is not restorable on its own.
@@ -93,6 +110,10 @@ namespace Abr
         virtual bool loadDataRange(uint32_t rangeIndex, void *pDataBuf, uint32_t length, uint32_t offset) = 0;
 
         virtual bool checkDataRange(uint32_t rangeIndex, std::vector<char> &tempBuf) = 0;
+
+        // Whether the key given on opening is the key of the backup.
+        // A backup opened with a key that does not match stays open for everything but its data.
+        virtual KeyCheck keyCheck() { return KeyCheck::NOT_CHECKED; }
 
         virtual bool close() = 0;
 

@@ -50,11 +50,42 @@ TEST(IndexFormat, HeaderFieldsAreAtTheirFormatOffsets)
     EXPECT_EQ(offsetof(IndexHeader, min_data_block), 40u);
     EXPECT_EQ(offsetof(IndexHeader, max_data_block), 44u);
     EXPECT_EQ(offsetof(IndexHeader, data_file_names_offset), 48u);
+    EXPECT_EQ(offsetof(IndexHeader, key_passes), 53u);
+    EXPECT_EQ(offsetof(IndexHeader, key_memory), 54u);
+    EXPECT_EQ(offsetof(IndexHeader, reserved), 56u);
     EXPECT_EQ(offsetof(IndexHeader, encryption_key), 64u);
     EXPECT_EQ(offsetof(IndexHeader, encryption_iv), 96u);
     EXPECT_EQ(offsetof(IndexHeader, orig_data_size), 112u);
     EXPECT_EQ(offsetof(IndexHeader, stored_data_size), 120u);
+    EXPECT_EQ(offsetof(IndexHeader, encryption_key_tag), 128u);
+    EXPECT_EQ(offsetof(IndexHeader, reserved1), 144u);
     EXPECT_EQ(offsetof(IndexHeader, data_file_names), 576u);
+}
+
+TEST(IndexFormat, HeaderFlagsAreTheDocumentedBitsOfOneByte)
+{
+    // Bit fields have no offsetof, so each flag is set alone in a zeroed header and looked up by its byte.
+    // The flags sit between the name list offset and the key derivation costs.
+    const size_t flagsOffset = offsetof(IndexHeader, data_file_names_offset) + sizeof(uint32_t);
+    ASSERT_EQ(flagsOffset, 52u);
+    ASSERT_EQ(flagsOffset + 1, offsetof(IndexHeader, key_passes));
+
+    const auto flagsByte = [&](const IndexHeader &header) {
+        return static_cast<unsigned>(reinterpret_cast<const unsigned char *>(&header)[flagsOffset]);
+    };
+
+    IndexHeader incremental{};
+    incremental.incremental = 1;
+    EXPECT_EQ(flagsByte(incremental), 0x01u);
+
+    IndexHeader keyWrap{};
+    keyWrap.key_wrap = 1;
+    EXPECT_EQ(flagsByte(keyWrap), 0x02u);
+
+    // What is left is reserved: six bits, the first of them bit 2.
+    IndexHeader reserved{};
+    reserved.reserved0 = 0x3f;
+    EXPECT_EQ(flagsByte(reserved), 0xfcu);
 }
 
 TEST(IndexFormat, RecordFieldsAreAtTheirFormatOffsets)
@@ -85,6 +116,18 @@ TEST(IndexFormat, ConstantsAreTheDocumentedOnes)
     EXPECT_STREQ(Abr::META_FILE_EXT, ".abrm");
     EXPECT_EQ(Abr::INDEX_FILE_VERSION, 1u);
     EXPECT_EQ(Abr::INDEX_FILE_MAX_FILES, 256u);
+}
+
+TEST(IndexFormat, KeyDerivationCostsAreTheDocumentedOnes)
+{
+    // What new backups are written with, and the most a reader takes from a header.
+    EXPECT_EQ(Abr::KEY_DERIVATION_MEMORY, 64u);
+    EXPECT_EQ(Abr::KEY_DERIVATION_PASSES, 3u);
+    EXPECT_EQ(Abr::KEY_DERIVATION_MAX_MEMORY, 1024u);
+    EXPECT_EQ(Abr::KEY_DERIVATION_MAX_PASSES, 16u);
+
+    EXPECT_LE(Abr::KEY_DERIVATION_MEMORY, Abr::KEY_DERIVATION_MAX_MEMORY);
+    EXPECT_LE(Abr::KEY_DERIVATION_PASSES, Abr::KEY_DERIVATION_MAX_PASSES);
 }
 
 TEST(IndexFormat, RecordConstructorSetsTheOriginalExtent)

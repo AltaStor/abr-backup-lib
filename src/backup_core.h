@@ -113,6 +113,7 @@ namespace Abr
         bool m_dataFileCreated = false;
 
         uint8_t m_encryptedKey[32]; // data encryption key wrapped with user provided encryption key
+        uint8_t m_encryptedKeyTag[16]; // authentication tag of the wrapped key
 
         uint8_t m_cryptoKey[32]; // data encryption key for AES-256-GCM
         uint8_t m_cryptoIV[16];
@@ -153,6 +154,10 @@ namespace Abr
 
         bool checkDataRange(uint32_t rangeIndex, std::vector<char> &tempBuf) override;
 
+        KeyCheck keyCheck() override {
+            return m_keyCheck;
+        }
+
         bool close() override;
         
         bool remove() override;
@@ -186,5 +191,7 @@ namespace Abr
 
         uint8_t m_cryptoKey[32];
         uint8_t m_cryptoIV[16];
+
+        KeyCheck m_keyCheck = KeyCheck::NOT_CHECKED;
     };    
 }

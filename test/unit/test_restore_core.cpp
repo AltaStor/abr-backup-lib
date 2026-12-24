@@ -84,6 +84,7 @@ namespace
         EXPECT_EQ(restored.maxDataBlock, info.maxDataBlock);
         EXPECT_EQ(restored.compression, 0u);
         EXPECT_EQ(restored.encryption, 0u);
+        EXPECT_EQ(restored.keyWrap, Abr::KEY_WRAP_SHA256);
         EXPECT_EQ(restored.incremental, 0u);
         EXPECT_EQ(restored.orig_data_size, 0x2000u);
         EXPECT_EQ(restored.stored_data_size, 0x2000u);
@@ -133,6 +134,32 @@ namespace
         ut::CerrCapture cerr;
         EXPECT_FALSE(newRestore()->open(kPath, kName));
         EXPECT_TRUE(cerr.contains("Invalid index file version")) << cerr.text();
+    }
+
+    TEST_F(RestoreCoreTest, OpenFailsOnHeaderFlagsItDoesNotKnow)
+    {
+        buildDefaultBackup();
+
+        // The flags share one byte: bit 0 says incremental, bit 1 how the data key is wrapped, the rest is reserved.
+        // A set reserved bit means a newer writer stored something this reader cannot follow.
+        const size_t flagsOffset = offsetof(Abr::IndexHeader, key_passes) - 1;
+
+        for (const uint8_t flag : { 0x04, 0x20, 0x80 }) {
+            patchHeader<uint8_t>(flagsOffset, flag);
+            resealHeader();
+
+            ut::CerrCapture cerr;
+            EXPECT_FALSE(newRestore()->open(kPath, kName)) << "flag " << static_cast<int>(flag);
+            EXPECT_TRUE(cerr.contains("newer version")) << cerr.text();
+            EXPECT_EQ(repo.openHandles, 0) << "the index file handle was leaked";
+        }
+
+        patchHeader<uint8_t>(flagsOffset, 0);
+        resealHeader();
+
+        auto restore = newRestore();
+        ASSERT_TRUE(restore->open(kPath, kName));
+        EXPECT_TRUE(restore->close());
     }
 
     TEST_F(RestoreCoreTest, OpenFailsWhenTheHeaderChecksumDoesNotMatch)

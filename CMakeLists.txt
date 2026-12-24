@@ -26,7 +26,8 @@ set(ABR_GTEST_SHA256 "78c676fc63881529bf97bf9d45948d905a66833fbfa5318ea2cd7478cb
     CACHE STRING "SHA256 of the fetched GoogleTest release archive")
 
 find_package(AWSSDK CONFIG REQUIRED COMPONENTS core s3)
-find_package(OpenSSL REQUIRED)
+# Argon2id, which derives the key that protects the data key of an encrypted backup, came with OpenSSL 3.2
+find_package(OpenSSL 3.2 REQUIRED)
 find_package(zstd CONFIG QUIET)
 find_package(Crc32c CONFIG QUIET)
 
