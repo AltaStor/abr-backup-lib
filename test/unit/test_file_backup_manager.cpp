@@ -29,6 +29,39 @@
 
 #include "test_support.h"
 
+#ifdef __linux__
+#include <sys/syscall.h>
+
+namespace
+{
+    // Where the names of the flushed files go while a test asks for them
+    std::vector<std::string> *flushedNames = nullptr;
+
+    // The name of the file or folder whose flush fails, when a test set one
+    std::string failingFlush;
+}
+
+// Takes the place of the C library's fsync in the whole test program.
+// It notes the name of what is flushed, fails for the name a test chose, and flushes as usual otherwise.
+extern "C" int fsync(int fd)
+{
+    if (flushedNames || !failingFlush.empty()) {
+        std::error_code ec;
+        const std::string name =
+            std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(fd), ec).filename().string();
+
+        if (flushedNames) {
+            flushedNames->push_back(name);
+        }
+        if (name == failingFlush) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return static_cast<int>(::syscall(SYS_fsync, fd));
+}
+#endif
+
 namespace
 {
     namespace fs = std::filesystem;
@@ -561,18 +594,200 @@ namespace
             auto bytes = ut::patternBuffer(0x1000, 0x1000);
             ASSERT_TRUE(backup->saveDataRange(bytes.data(), bytes.size(), 0));
 
-            EXPECT_TRUE(fs::exists(tempDir.path() / kPath / (kName + Abr::INDEX_FILE_EXT)));
+            EXPECT_TRUE(fs::exists(tempDir.path() / kPath / (kName + Abr::DATA_FILE_EXT)));
         }
 
         // Dropping the backup without finalizing it is a caller giving up, and
         // what it wrote must not be left in the repository.
-        EXPECT_FALSE(fs::exists(tempDir.path() / kPath / (kName + Abr::INDEX_FILE_EXT)));
-        EXPECT_FALSE(fs::exists(tempDir.path() / kPath / (kName + Abr::DATA_FILE_EXT)));
+        EXPECT_TRUE(fs::is_empty(tempDir.path() / kPath));
 
         std::vector<std::string> backups;
         ASSERT_TRUE(manager->listBackups(kPath, backups));
         EXPECT_TRUE(backups.empty());
     }
+
+    TEST_F(FileBackupManagerTest, ABackupIsNotListedBeforeItIsFinalized)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::shared_ptr<Abr::IBackup> backup;
+        ASSERT_TRUE(manager->createBackup(kPath, kName, defaultInfo(), backup));
+
+        auto bytes = ut::patternBuffer(0x1000, 0x1000);
+        ASSERT_TRUE(backup->saveDataRange(bytes.data(), bytes.size(), 0));
+
+        // Until the backup is finalized its index has a temporary name, which no listing shows
+        const fs::path index = tempDir.path() / kPath / (kName + Abr::INDEX_FILE_EXT);
+        const fs::path unfinished = index.string() + ".tmp";
+
+        EXPECT_FALSE(fs::exists(index));
+        EXPECT_TRUE(fs::exists(unfinished));
+
+        std::vector<std::string> backups;
+        ASSERT_TRUE(manager->listBackups(kPath, backups));
+        EXPECT_TRUE(backups.empty());
+
+        std::vector<Abr::StoredName> names;
+        ASSERT_TRUE(manager->listNames("", true, names));
+        EXPECT_TRUE(names.empty());
+
+        ASSERT_TRUE(backup->finalizeBackup());
+
+        EXPECT_TRUE(fs::exists(index));
+        EXPECT_FALSE(fs::exists(unfinished));
+
+        ASSERT_TRUE(manager->listBackups(kPath, backups));
+        EXPECT_EQ(backups, (std::vector<std::string>{ kName }));
+    }
+
+    TEST_F(FileBackupManagerTest, WhatAKilledRunLeavesIsNotListedAndCanBeRemoved)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        // A run that is killed cannot clean up: its unfinished index and a part of its data stay
+        const fs::path folder = tempDir.path() / kPath;
+        const fs::path unfinished = folder / (kName + Abr::INDEX_FILE_EXT + ".tmp");
+        const fs::path data = folder / (kName + Abr::DATA_FILE_EXT);
+
+        fs::create_directories(folder);
+        ASSERT_TRUE(ut::writeWholeFile(unfinished, {}));
+        ASSERT_TRUE(ut::writeWholeFile(data, std::vector<char>(64, 'x')));
+
+        std::vector<std::string> backups;
+        ASSERT_TRUE(manager->listBackups(kPath, backups));
+        EXPECT_TRUE(backups.empty());
+
+        std::vector<Abr::StoredName> names;
+        ASSERT_TRUE(manager->listNames("", true, names));
+        EXPECT_TRUE(names.empty());
+
+        // The name stays taken until the leftovers are removed, since the run could as well be alive
+        {
+            ut::CerrCapture cerr;
+            std::shared_ptr<Abr::IBackup> backup;
+            EXPECT_FALSE(manager->createBackup(kPath, kName, defaultInfo(), backup));
+            EXPECT_TRUE(cerr.contains("did not finish")) << cerr.text();
+        }
+        EXPECT_TRUE(fs::exists(unfinished));
+        EXPECT_TRUE(fs::exists(data));
+
+        EXPECT_TRUE(manager->deleteBackup(kPath, kName));
+        EXPECT_TRUE(fs::is_empty(folder));
+
+        ASSERT_NO_FATAL_FAILURE(writeBackup(manager, ut::patternBuffer(0x1000, 0x1000)));
+    }
+
+    TEST_F(FileBackupManagerTest, ASecondRunOfABackupThatIsBeingWrittenIsRefused)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::shared_ptr<Abr::IBackup> first;
+        ASSERT_TRUE(manager->createBackup(kPath, kName, defaultInfo(), first));
+
+        auto original = ut::patternBuffer(0x2000, 0x2000);
+        ASSERT_TRUE(first->saveDataRange(original.data(), original.size(), 0));
+
+        {
+            ut::CerrCapture cerr;
+            std::shared_ptr<Abr::IBackup> second;
+            EXPECT_FALSE(manager->createBackup(kPath, kName, defaultInfo(), second));
+        }
+
+        // The refused run took nothing from the first one, which ends as if it had been alone
+        ASSERT_TRUE(first->finalizeBackup());
+
+        std::shared_ptr<Abr::IRestore> restore;
+        ASSERT_TRUE(manager->openBackup(kPath, kName, restore));
+
+        std::vector<char> loaded(original.size(), 0);
+        ASSERT_TRUE(restore->loadDataRange(0, loaded.data(), loaded.size(), 0));
+        EXPECT_EQ(loaded, original);
+
+        EXPECT_TRUE(restore->close());
+    }
+
+    TEST_F(FileBackupManagerTest, ABackupDoesNotReplaceAnIndexThatAppearedWhileItWasWritten)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::shared_ptr<Abr::IBackup> backup;
+        ASSERT_TRUE(manager->createBackup(kPath, kName, defaultInfo(), backup));
+
+        auto bytes = ut::patternBuffer(0x1000, 0x1000);
+        ASSERT_TRUE(backup->saveDataRange(bytes.data(), bytes.size(), 0));
+
+        // Something else gave the name an index meanwhile, as a copy by hand or a tool of an earlier version would
+        const fs::path index = tempDir.path() / kPath / (kName + Abr::INDEX_FILE_EXT);
+        const std::vector<char> foreign = { 'o', 't', 'h', 'e', 'r' };
+        ASSERT_TRUE(ut::writeWholeFile(index, foreign));
+
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(backup->finalizeBackup());
+
+        // The index that was there is neither replaced nor removed with what the failed backup wrote
+        EXPECT_EQ(ut::readWholeFile(index), foreign);
+        EXPECT_FALSE(fs::exists(index.string() + ".tmp"));
+    }
+
+#ifdef __linux__
+    TEST_F(FileBackupManagerTest, AFinalizedBackupIsFlushedToStableStorage)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::shared_ptr<Abr::IBackup> backup;
+        ASSERT_TRUE(manager->createBackup(kPath, kName, defaultInfo(), backup));
+
+        auto bytes = ut::patternBuffer(0x1000, 0x1000);
+        ASSERT_TRUE(backup->saveDataRange(bytes.data(), bytes.size(), 0));
+
+        std::vector<std::string> flushed;
+        flushedNames = &flushed;
+        const bool finalized = backup->finalizeBackup();
+        flushedNames = nullptr;
+
+        ASSERT_TRUE(finalized);
+
+        // The data first, then the index while it has its temporary name, then the folder that got the index's name
+        EXPECT_EQ(flushed, (std::vector<std::string>{ kName + Abr::DATA_FILE_EXT,
+                                                      kName + Abr::INDEX_FILE_EXT + ".tmp", kPath }));
+    }
+
+    TEST_F(FileBackupManagerTest, ABackupThatCannotBeFlushedIsNotKept)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        const std::vector<std::string> flushes = { kName + Abr::DATA_FILE_EXT, kName + Abr::INDEX_FILE_EXT + ".tmp",
+                                                   kPath };
+        for (const std::string &failing : flushes) {
+            SCOPED_TRACE("the flush of " + failing + " fails");
+
+            std::shared_ptr<Abr::IBackup> backup;
+            ASSERT_TRUE(manager->createBackup(kPath, kName, defaultInfo(), backup));
+
+            auto bytes = ut::patternBuffer(0x1000, 0x1000);
+            ASSERT_TRUE(backup->saveDataRange(bytes.data(), bytes.size(), 0));
+
+            ut::CerrCapture cerr;
+            failingFlush = failing;
+            const bool finalized = backup->finalizeBackup();
+            failingFlush.clear();
+
+            EXPECT_FALSE(finalized);
+            EXPECT_TRUE(cerr.contains("Input/output error")) << cerr.text();
+
+            // A backup that may not be on stable storage is no backup: nothing of it stays, and its name is free
+            EXPECT_TRUE(fs::is_empty(tempDir.path() / kPath));
+        }
+
+        ASSERT_NO_FATAL_FAILURE(writeBackup(manager, ut::patternBuffer(0x1000, 0x1000)));
+    }
+#endif
 
     //
     // Metadata

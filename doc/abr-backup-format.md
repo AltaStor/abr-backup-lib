@@ -59,15 +59,19 @@ On S3 that string is the object key.
 
 - **Listing.** A backup is listed when its `.abri` exists.
   A data file with no index is not a backup: it is the leftover of a run that died before it committed.
+  On the file backend the index of a backup that is being written is `<name>.abri.tmp`, which is not listed either.
 - **Naming.** The base name plus `.abrd` must fit in 3519 bytes, the size of the name list in the index header.
   Longer names are refused when the backup is created.
 - **No overwrite.** Creating a backup fails if its index already exists, on both backends.
   On S3 it also fails if its data object exists, or if the storage does not answer whether one of them does.
+  On the file backend it also fails while `<name>.abri.tmp` exists: another run is writing the backup, or a run that
+  was killed left the file, and the backup has to be deleted before it is written again.
 - **File backend permissions (POSIX).** Folders are created as `0750` and files as `0640`.
   An existing repository folder more permissive than `0750` is refused, or tightened when the caller asked for the
   folder to be set up.
   On Windows the folder ACL decides access instead.
 - **Delete.** Deleting a backup removes `.abri`, `.abrd` and `.abrm` by name, in this order.
+  On the file backend `<name>.abri.tmp` goes after the index.
   While the index cannot be removed, for example under Object Lock, the other files are kept.
   It does not need a readable index, so it also cleans up the leftovers of an interrupted run.
   On S3 it also aborts any pending multipart upload of the data object.
@@ -284,6 +288,7 @@ A backup becomes visible atomically, through its index:
 
 1. Create the index object, failing if it already exists, and the data object.
    On S3 the data object is a multipart upload.
+   On the file backend the index is created as `<name>.abri.tmp`, failing if that file exists.
 2. Stream chunks into the data object.
    On S3 they are buffered into parts. S3 takes 10,000 of them in one upload, so their size is planned from the size of
    the disk: up to about 47 GiB every part is 5 to 8 MiB, and for a larger disk each part is a little larger than the
@@ -291,12 +296,19 @@ A backup becomes visible atomically, through its index:
    A disk over 47 TiB does not fit into one upload and is refused before anything is written.
 3. Close the data object.
    On S3 this completes the multipart upload.
+   On the file backend the data file is flushed to stable storage.
 4. Only then write the whole index, header and records, in one write, and close it.
    On S3 this is a single `PutObject`.
+   On the file backend the index is flushed, renamed to `<name>.abri`, and its folder is flushed.
+   A flush that fails fails the backup.
 
 Any failure, abort or interruption before step 4 completes removes what was written, index first, so a listed backup
 is never one that cannot be restored.
 If even that cleanup fails, the library reports that the partial backup has to be deleted by hand.
+
+A run that is killed removes nothing.
+On the file backend it leaves `<name>.abri.tmp` and a part of the data file, and on S3 a pending multipart upload.
+No listing shows them, and deleting the backup by name removes them.
 
 ## Metadata (.abrm)
 

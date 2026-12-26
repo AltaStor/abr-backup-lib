@@ -61,6 +61,11 @@ namespace Abr
         bool closeFile(Handle hFile, bool bDelete = false) override;
 
         bool deleteFile(const std::string &fullName) override;
+
+    private:
+        // The files this backup writes under a temporary name, each with whether it has got its own name yet.
+        // Until it has, a file of that name is not this backup's to delete.
+        std::map<std::string, bool> m_inPlace;
     };
 
     //
@@ -251,6 +256,124 @@ namespace
         return ok;
     }
 #endif
+
+    // The ending of the name an index is written under until it is complete.
+    // It is no backup extension, so a listing never shows such a file.
+    // Every run of one backup uses the same name, so a second run finds the file of the first and stops.
+    const char *const UNFINISHED_EXT = ".tmp";
+
+#ifdef _WIN32
+    std::string lastErrorText(DWORD error)
+    {
+        return error ? std::system_category().message(static_cast<int>(error)) : std::string("unknown error");
+    }
+#endif
+
+    // Creates an empty file that must not be there yet, and tells a file that is there from any other failure
+    bool createNewFile(const std::string &path, bool &exists, std::string &error)
+    {
+        exists = false;
+#ifdef _WIN32
+        const HANDLE handle = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+                                          nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            const DWORD code = GetLastError();
+            exists = code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS;
+            error = lastErrorText(code);
+            return false;
+        }
+        CloseHandle(handle);
+#else
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0640);
+        if (fd < 0) {
+            exists = errno == EEXIST;
+            error = errnoText(errno);
+            return false;
+        }
+        ::close(fd);
+#endif
+        return true;
+    }
+
+    // Flushes what a file holds to stable storage.
+    // The file is opened again for it, since the stream that wrote it has no handle to flush.
+    bool flushFile(const std::string &path, std::string &error)
+    {
+#ifdef _WIN32
+        const HANDLE handle = CreateFileA(path.c_str(), GENERIC_WRITE,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            error = lastErrorText(GetLastError());
+            return false;
+        }
+        const bool flushed = FlushFileBuffers(handle) != 0;
+        const DWORD code = GetLastError();
+        CloseHandle(handle);
+        if (!flushed) {
+            error = lastErrorText(code);
+        }
+        return flushed;
+#else
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+        if (fd < 0) {
+            error = errnoText(errno);
+            return false;
+        }
+        // A file system that cannot flush says so with EINVAL, which leaves nothing to do
+        const bool flushed = ::fsync(fd) == 0 || errno == EINVAL;
+        const int flushError = errno;
+        const bool closed = ::close(fd) == 0;
+        const int closeError = errno;
+        if (!flushed) {
+            error = errnoText(flushError);
+        } else if (!closed) {
+            error = errnoText(closeError);
+        }
+        return flushed && closed;
+#endif
+    }
+
+    // Gives a finished file its own name, and makes the name last through a crash.
+    // A name that is taken is left alone: inPlace tells whether the file got its name, also when the flush after
+    // it failed.
+    bool putInPlace(const std::string &writtenPath, const std::string &filePath, bool &inPlace, std::string &error)
+    {
+        inPlace = false;
+#ifdef _WIN32
+        if (!MoveFileExA(writtenPath.c_str(), filePath.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            error = lastErrorText(GetLastError());
+            return false;
+        }
+        inPlace = true;
+#else
+        int renamed = -1;
+        errno = ENOSYS;
+#ifdef RENAME_NOREPLACE
+        renamed = ::renameat2(AT_FDCWD, writtenPath.c_str(), AT_FDCWD, filePath.c_str(), RENAME_NOREPLACE);
+#endif
+        // A file system that cannot rename without replacing says so, and the name is looked up first there
+        if (renamed != 0 && (errno == EINVAL || errno == ENOSYS || errno == ENOTSUP)) {
+            std::error_code ec;
+            if (fs::exists(filePath, ec)) {
+                errno = EEXIST;
+            } else {
+                renamed = ::rename(writtenPath.c_str(), filePath.c_str());
+            }
+        }
+        if (renamed != 0) {
+            error = errnoText(errno);
+            return false;
+        }
+        inPlace = true;
+
+        if (!flushFolder(fs::path(filePath).parent_path(), error)) {
+            error = "its folder could not be flushed: " + error;
+            return false;
+        }
+#endif
+        return true;
+    }
 }
 
 Abr::FileBackupManager::~FileBackupManager()
@@ -589,8 +712,12 @@ bool Abr::FileBackupManager::deleteBackup(const std::string &path, const std::st
 
     // The index goes first, and the rest only after it: without its index a backup is no longer listed, so a removal
     // that stops halfway never leaves one that opens and fails at its first read.
-    for (const char *ext : { Abr::INDEX_FILE_EXT, Abr::DATA_FILE_EXT, Abr::META_FILE_EXT }) {
-        fs::path filePath = basePath + ext;
+    // The index a run left unfinished goes too, or its name could not be written again.
+    const std::string indexPath = basePath + Abr::INDEX_FILE_EXT;
+
+    for (const std::string &file : { indexPath, indexPath + UNFINISHED_EXT, basePath + Abr::DATA_FILE_EXT,
+                                     basePath + Abr::META_FILE_EXT }) {
+        fs::path filePath = file;
 
         std::error_code ec;
         if (!fs::exists(filePath, ec)) {
@@ -600,7 +727,7 @@ bool Abr::FileBackupManager::deleteBackup(const std::string &path, const std::st
         found = true;
         ok = removeRepositoryFile(filePath) && ok;
 
-        if (!ok && ext == Abr::INDEX_FILE_EXT) {
+        if (!ok && file == indexPath) {
             break;
         }
     }
@@ -622,12 +749,16 @@ bool Abr::FileBackupManager::deleteBackup(const std::string &path, const std::st
 class WriteFileHandle : public std::ofstream
 {
 public:
-    WriteFileHandle(const std::string &filename)
+    WriteFileHandle(const std::string &filename, const std::string &finalName)
         : std::ofstream(filename, std::ios::out | std::ios::binary )
         , m_filename(filename)
+        , m_finalName(finalName)
     {}
 
+    // Where the bytes go
     std::string m_filename;
+    // The name the file takes when it is closed, for one that is written under a temporary name; empty otherwise
+    std::string m_finalName;
 };
 
 Handle Abr::FileBackup::createFile(const std::string &fullName, bool partialWrite)
@@ -649,26 +780,51 @@ Handle Abr::FileBackup::createFile(const std::string &fullName, bool partialWrit
         }
     }
 
+    // A file that has to be whole when it appears is written under a temporary name and takes its own when it is
+    // closed. Until then no listing shows it, and a run that dies leaves nothing that passes for a backup.
+    const std::string writtenPath = partialWrite ? path : path + UNFINISHED_EXT;
+
+    if (!partialWrite) {
+        bool exists = false;
+        std::string error;
+        if (!createNewFile(writtenPath, exists, error)) {
+            if (exists) {
+                std::cerr << "Error: '" << writtenPath << "' exists: another run is writing this backup, or one that "
+                          << "did not finish left it. Remove the backup before it is written again.\n";
+            } else {
+                std::cerr << "Error: failed to create file '" << writtenPath << "': " << error << std::endl;
+            }
+            return nullptr;
+        }
+    }
+
+    if (!partialWrite) {
+        m_inPlace[path] = false;
+    }
+
     errno = 0;
-    WriteFileHandle *pFile = new WriteFileHandle(path);
+    WriteFileHandle *pFile = new WriteFileHandle(writtenPath, partialWrite ? std::string() : path);
 
     if (!pFile || pFile->fail()) {
-        std::cerr << "Error: failed to create file '" << path << "': " << errnoText(errno) << std::endl;
+        std::cerr << "Error: failed to create file '" << writtenPath << "': " << errnoText(errno) << std::endl;
         if (pFile) {
             delete pFile;
+        }
+        if (!partialWrite) {
+            removeRepositoryFile(writtenPath);
         }
         return nullptr;
     }
 
     // ofstream creates the file with 0666 & ~umask, tighten it to the backup mode
-    std::filesystem::permissions(path, BACKUP_FILE_PERMS, std::filesystem::perm_options::replace, ec);
+    std::filesystem::permissions(writtenPath, BACKUP_FILE_PERMS, std::filesystem::perm_options::replace, ec);
     if (ec) {
         std::cerr << "Failed to set " << permsToOctal(BACKUP_FILE_PERMS) << " permissions on '"
-                  << path << "': " << ec.message() << std::endl;
+                  << writtenPath << "': " << ec.message() << std::endl;
         pFile->close();
         delete pFile;
         std::error_code removeEc;
-        std::filesystem::remove(path, removeEc);
+        std::filesystem::remove(writtenPath, removeEc);
         return nullptr;
     }
 
@@ -711,7 +867,8 @@ bool Abr::FileBackup::closeFile(Handle hFile, bool bDelete)
     const bool closed = !pFile->fail();
     const int closeError = errno;
 
-    std::filesystem::path filePath = pFile->m_filename;
+    const std::string filePath = pFile->m_filename;
+    const std::string finalPath = pFile->m_finalName;
 
     delete pFile;
 
@@ -720,16 +877,45 @@ bool Abr::FileBackup::closeFile(Handle hFile, bool bDelete)
     if (bDelete) {
         return removeRepositoryFile(filePath);
     }
+
+    // The caller takes a closed file for written, so it is flushed to stable storage here.
+    // A file under a temporary name gets its own name only after that, so the name never stands for a part of it.
+    std::string error;
+    bool ok = closed;
+
     if (!closed) {
-        std::cerr << "Error: writing '" << filePath.string() << "' failed when it was closed: "
-                  << errnoText(closeError) << std::endl;
+        std::cerr << "Error: writing '" << filePath << "' failed when it was closed: " << errnoText(closeError)
+                  << std::endl;
+    } else if (!flushFile(filePath, error)) {
+        std::cerr << "Error: flushing '" << filePath << "' to stable storage failed: " << error << std::endl;
+        ok = false;
+    } else if (!finalPath.empty()) {
+        bool inPlace = false;
+        ok = putInPlace(filePath, finalPath, inPlace, error);
+        m_inPlace[finalPath] = inPlace;
+        if (!ok) {
+            std::cerr << "Error: giving '" << filePath << "' its name '" << finalPath << "' failed: " << error
+                      << std::endl;
+        }
     }
-    return closed;
+
+    // The temporary file of a failed close is of no use, and would stop the next run of this backup
+    if (!ok && !finalPath.empty()) {
+        removeRepositoryFile(filePath);
+    }
+    return ok;
 }
 
 bool Abr::FileBackup::deleteFile(const std::string &fullName)
 {
-    return removeRepositoryFile(m_pManager->getFolder() + "/" + fullName);
+    const std::string path = m_pManager->getFolder() + "/" + fullName;
+
+    // A file under this name that the backup did not put there is the file of someone else
+    const auto written = m_inPlace.find(path);
+    if (written != m_inPlace.end() && !written->second) {
+        return true;
+    }
+    return removeRepositoryFile(path);
 }
 
 namespace
@@ -743,13 +929,6 @@ namespace
         int fd = -1;
 #endif
     };
-
-#ifdef _WIN32
-    std::string lastErrorText(DWORD error)
-    {
-        return error ? std::system_category().message(static_cast<int>(error)) : std::string("unknown error");
-    }
-#endif
 }
 
 Handle Abr::FileRestore::openFile(const std::string &fullName)

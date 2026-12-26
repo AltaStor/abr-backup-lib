@@ -101,7 +101,10 @@ apart. See [doc/abr-backup-format.md](doc/abr-backup-format.md#encryption).
 - **File** (`FileBackupManager`) — stores backups under a local folder,
   which it locks down to `750` permissions (or stricter) and can create
   on demand. With `m_groupMayWrite` it accepts `770`, for a folder shared
-  with the hosts that write into it; others still get nothing.
+  with the hosts that write into it; others still get nothing. The index
+  of a backup is written as `<name>.abri.tmp`, and gets its name once the
+  data file and the index are flushed to stable storage, so a listed
+  backup is a complete one, also after a run that was killed.
 - **S3** (`S3BackupManager`) — stores backups as objects in an S3-compatible
   bucket via the AWS SDK for C++. Supports a custom endpoint, region,
   credentials/profile, path-style addressing, and TLS verification
