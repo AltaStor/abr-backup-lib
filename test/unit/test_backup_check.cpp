@@ -226,4 +226,81 @@ namespace
         EXPECT_TRUE(Abr::checkDataRanges(*restore, 4, [] { return true; }, [](uint32_t, bool) { FAIL(); }));
         restore->close();
     }
+
+    //
+    // The check of the data file by what its storage tells about it
+    //
+
+    class DataFileCheckTest : public BackupCheckTest
+    {
+    protected:
+        Abr::DataFileCheck checkFile()
+        {
+            auto restore = newRestore();
+            EXPECT_TRUE(restore->open(kPath, kName));
+            repo.reads = ut::SharedCount();
+            m_reason.clear();
+            const auto result = restore->checkDataFile(m_reason);
+            EXPECT_EQ(repo.reads, 0) << "the data file was read";
+            restore->close();
+            return result;
+        }
+
+        uint32_t crcOfDataFile()
+        {
+            const auto *data = repo.find(dataFile());
+            return crc32c::Crc32c(reinterpret_cast<const uint8_t *>(data->data()), data->size());
+        }
+
+        std::string m_reason;
+    };
+
+    TEST_F(DataFileCheckTest, TheChecksumOfTheWholeFileMatches)
+    {
+        repo.storedCrc = crcOfDataFile();
+        repo.storedCrcOfWholeFile = true;
+        EXPECT_EQ(checkFile(), Abr::DataFileCheck::MATCHES);
+
+        // Some storage does not say what its value is of. The right value is proof enough.
+        repo.storedCrcOfWholeFile = false;
+        EXPECT_EQ(checkFile(), Abr::DataFileCheck::MATCHES);
+    }
+
+    TEST_F(DataFileCheckTest, AnotherChecksumOfTheWholeFileDiffers)
+    {
+        repo.storedCrc = crcOfDataFile() ^ 1;
+        repo.storedCrcOfWholeFile = true;
+        EXPECT_EQ(checkFile(), Abr::DataFileCheck::DIFFERS);
+        EXPECT_NE(m_reason.find("checksum"), std::string::npos) << m_reason;
+    }
+
+    TEST_F(DataFileCheckTest, AChecksumThatMayBeOfThePartsProvesNothing)
+    {
+        repo.storedCrc = crcOfDataFile() ^ 1;
+        EXPECT_EQ(checkFile(), Abr::DataFileCheck::NOT_CHECKED);
+
+        repo.storedCrc.reset();
+        EXPECT_EQ(checkFile(), Abr::DataFileCheck::NOT_CHECKED);
+        EXPECT_EQ(m_reason, "the storage has no checksum of the whole data file");
+    }
+
+    TEST_F(DataFileCheckTest, AFileOfAnotherSizeDiffersWithoutAChecksum)
+    {
+        repo.find(dataFile())->pop_back();
+        EXPECT_EQ(checkFile(), Abr::DataFileCheck::DIFFERS);
+        EXPECT_EQ(m_reason, "the data file has 163839 bytes, and its index describes 163840");
+    }
+
+    TEST_F(DataFileCheckTest, AnEmptyFileMatchesABackupWithoutData)
+    {
+        writeBackup(ut::defaultInfo(), {}, "", "empty");
+        auto restore = newRestore();
+        ASSERT_TRUE(restore->open(kPath, "empty"));
+        EXPECT_EQ(restore->checkDataFile(m_reason), Abr::DataFileCheck::MATCHES);
+
+        repo.files.erase(dataFile("empty"));
+        EXPECT_EQ(restore->checkDataFile(m_reason), Abr::DataFileCheck::FAILED);
+        EXPECT_NE(m_reason.find("there is no file"), std::string::npos) << m_reason;
+        restore->close();
+    }
 }

@@ -8,11 +8,14 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <openssl/evp.h>
 
 #include "crc32c/crc32c.h"
 
@@ -72,6 +75,27 @@ namespace ut
         std::unique_ptr<ut::MemoryRestore> newRestore()
         {
             return std::make_unique<ut::MemoryRestore>(repo, manager);
+        }
+
+        // What sha256sum prints for the stored index
+        std::string indexSha256(const std::string &name = kName)
+        {
+            const auto *index = repo.find(ut::indexName(kPath, name));
+            if (!index) {
+                return "";
+            }
+
+            uint8_t digest[EVP_MAX_MD_SIZE];
+            unsigned int length = 0;
+            EXPECT_EQ(EVP_Digest(index->data(), index->size(), digest, &length, EVP_sha256(), nullptr), 1);
+
+            std::string hex;
+            for (unsigned int i = 0; i < length; ++i) {
+                char byte[3];
+                snprintf(byte, sizeof(byte), "%02x", digest[i]);
+                hex += byte;
+            }
+            return hex;
         }
 
         Abr::IndexHeader readHeader(const std::string &name = kName) const

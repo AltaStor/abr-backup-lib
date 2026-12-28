@@ -21,6 +21,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,11 @@ namespace ut
 
         // The most bytes a read of several chunks takes, as S3 storage has it. With 0 chunks are read one by one.
         uint32_t maxMergedRead = 0;
+
+        // What the storage says about the checksum of a whole file: nothing, or a value, with or without the word that
+        // it is the one of the whole file
+        std::optional<uint32_t> storedCrc;
+        bool storedCrcOfWholeFile = false;
 
         // Called before every read with the file's name, the offset and the length, from the thread that reads.
         // Returning false fails the read. A hook guards whatever it shares with the test itself.
@@ -209,6 +215,12 @@ namespace ut
             m_maxWriteSize = maxWriteSize;
         }
 
+        // The index of a real backup takes 4 GiB before it is full
+        void setMaxIndexRecords(uint32_t count)
+        {
+            m_maxIndexRecords = count;
+        }
+
         const std::vector<Abr::IndexRecord> &records() const
         {
             return m_indexRecords;
@@ -321,6 +333,12 @@ namespace ut
             return m_repo.maxMergedRead;
         }
 
+        // Has the index read in pieces of this many records
+        void setRecordsPerRead(uint32_t count)
+        {
+            m_recordsPerRead = count;
+        }
+
     protected:
         Handle openFile(const std::string &fullName) override
         {
@@ -364,6 +382,21 @@ namespace ut
             }
 
             memcpy(pDataBuf, data->data() + offset, dataLength);
+            return true;
+        }
+
+        bool fileState(Handle hFile, Abr::StoredFileState &state, std::string &error) override
+        {
+            auto *handle = static_cast<MemoryHandle *>(hFile);
+            const auto *data = m_repo.find(handle->name);
+            if (!data) {
+                error = "there is no file '" + handle->name + "'";
+                return false;
+            }
+
+            state.size = data->size();
+            state.crc32c = m_repo.storedCrc;
+            state.crcOfWholeFile = m_repo.storedCrcOfWholeFile;
             return true;
         }
 

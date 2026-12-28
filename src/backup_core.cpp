@@ -5,11 +5,14 @@
 //
 
 #include "backup_core.h"
+#include "crc32c_combine.h"
 #include <iostream>
 #include <memory>
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <new>
+#include <numeric>
 #include <assert.h>
 #include <zstd.h>
 #include <openssl/aes.h>
@@ -51,6 +54,46 @@ static void makeChunkNonce(const uint8_t iv[16], uint64_t offset, uint8_t nonce[
         nonce[i] ^= (offset >> (i * 8)) & 0xFF;
     }
 }
+
+//
+// SHA-256 of data that comes in pieces, in lower case hex
+//
+class Sha256
+{
+public:
+    Sha256()
+        : m_ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free)
+        , m_ok(m_ctx && EVP_DigestInit_ex(m_ctx.get(), EVP_sha256(), nullptr) == 1)
+    {}
+
+    void update(const void *pData, size_t length)
+    {
+        m_ok = m_ok && EVP_DigestUpdate(m_ctx.get(), pData, length) == 1;
+    }
+
+    bool finish(std::string &hex)
+    {
+        uint8_t digest[EVP_MAX_MD_SIZE];
+        unsigned int length = 0;
+
+        if (!m_ok || EVP_DigestFinal_ex(m_ctx.get(), digest, &length) != 1) {
+            std::cerr << "Failed to calculate the SHA-256 of the index" << std::endl;
+            return false;
+        }
+
+        static const char digits[] = "0123456789abcdef";
+        hex.clear();
+        for (unsigned int i = 0; i < length; ++i) {
+            hex += digits[digest[i] >> 4];
+            hex += digits[digest[i] & 0xF];
+        }
+        return true;
+    }
+
+private:
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> m_ctx;
+    bool m_ok;
+};
 
 // The data key of a backup is stored wrapped with a key made from the secret the caller gives.
 // Backups written before the key derivation was added made it with one SHA-256 of the secret and wrapped with
@@ -343,6 +386,7 @@ bool Abr::BackupCore::create(const std::string &path, const std::string &name,
     m_path = path;
     m_name = name;
     m_info = info;
+    m_info.indexDigest.clear();
     m_info.keyWrap = info.encryption ? Abr::KEY_WRAP_ARGON2ID : Abr::KEY_WRAP_SHA256;
 
     m_info.orig_data_size = 0;
@@ -530,6 +574,13 @@ bool Abr::BackupCore::saveDataRange(void *pDataBuf, uint32_t dataLength, uint64_
             length = m_info.maxDataBlock;
         }
 
+        // Every record stays in memory until the backup ends, and its index has room for this many
+        if (m_indexRecords.size() >= m_maxIndexRecords) {
+            std::cerr << "Error: backup '" << m_name << "' needs more than " << m_maxIndexRecords
+                      << " data blocks, which is the most that the index of a backup holds" << std::endl;
+            return false;
+        }
+
         // Prepare index record for this chunk (orig length is 'length')
         Abr::IndexRecord record(origOffset, length);
         record.chunk_offset = m_dataFileLength + m_dataBufLength;
@@ -595,7 +646,13 @@ bool Abr::BackupCore::saveDataRange(void *pDataBuf, uint32_t dataLength, uint64_
         // Calculate CRC32C for stored chunk (compressed/raw/encrypted)
         record.chunk_crc32c = crc32c::Crc32c(writePtr, storedLen);
 
-        m_indexRecords.emplace_back(record);
+        try {
+            m_indexRecords.emplace_back(record);
+        } catch (const std::bad_alloc &) {
+            std::cerr << "Error: not enough memory for the index of backup '" << m_name << "', which has "
+                      << m_indexRecords.size() << " records so far" << std::endl;
+            return false;
+        }
         origOffset += length; // advance by original (uncompressed) length
 
         // Write stored data (either compressed buffer or original data)
@@ -678,8 +735,8 @@ bool Abr::BackupCore::finalizeBackup(bool abort)
         return false;
     }
 
-    uint32_t indexCount = m_indexRecords.size();
-    uint64_t indexSize = Abr::INDEX_FILE_RECORD_SIZE * indexCount;
+    const auto indexCount = static_cast<uint32_t>(m_indexRecords.size());
+    const uint64_t indexSize = Abr::indexRecordsSize(indexCount);
 
     char *pBuf = new (std::nothrow) char[Abr::INDEX_FILE_HEADER_SIZE + indexSize];
     if (!pBuf) {
@@ -748,6 +805,16 @@ bool Abr::BackupCore::finalizeBackup(bool abort)
     pHeader->header_crc32c = 0;
     pHeader->header_crc32c = crc32c::Crc32c(reinterpret_cast<const uint8_t *>(pBuf), Abr::INDEX_FILE_HEADER_SIZE);
 
+    // Taken from the memory the index is written from, so it also tells an index that the storage did not keep right
+    std::string indexDigest;
+    Sha256 digest;
+    digest.update(pBuf, Abr::INDEX_FILE_HEADER_SIZE + indexSize);
+    if (!digest.finish(indexDigest)) {
+        delete[] pBuf;
+        discardPartialBackup();
+        return false;
+    }
+
     if (!writeFile(m_hIndexFile, pBuf, Abr::INDEX_FILE_HEADER_SIZE + indexSize)) {
         std::cerr << "Failed to write backup file index '" << m_name << "'!\n";
         delete[] pBuf;
@@ -770,6 +837,7 @@ bool Abr::BackupCore::finalizeBackup(bool abort)
     // and must not be touched by any later cleanup.
     m_indexFileCreated = false;
     m_dataFileCreated = false;
+    m_info.indexDigest = indexDigest;
 
     //std::cout << "Backup file index '" << m_name << "' created\n";
 
@@ -946,6 +1014,124 @@ bool Abr::RestoreCore::readInfo(const std::string &path, const std::string &name
     return read;
 }
 
+bool Abr::RestoreCore::readRecords(Handle hIndexFile, const std::string &indexPath,
+                                   const Abr::IndexHeader &indexHeader)
+{
+    Sha256 digest;
+    digest.update(&indexHeader, sizeof(indexHeader));
+
+    // A backup that stored nothing, of an image without any data or an incremental without any change, has no records.
+    // It is a valid backup with an empty data file, and its header has no checksum of the records to check.
+    m_numIndexRecords = indexHeader.index_count;
+    if (m_numIndexRecords) {
+        m_pIndexRecords = new (std::nothrow) Abr::IndexRecord[m_numIndexRecords];
+        if (!m_pIndexRecords) {
+            std::cerr << "Memory alloc error!\n";
+            return false;
+        }
+
+        // One read takes less than 4 GiB, and a piece that fails on the way costs less to read again
+        uint32_t crc = 0;
+        for (uint32_t first = 0; first < m_numIndexRecords;) {
+            const uint32_t count = std::min(m_recordsPerRead, m_numIndexRecords - first);
+            const auto length = static_cast<uint32_t>(Abr::indexRecordsSize(count));
+            Abr::IndexRecord *pPiece = m_pIndexRecords + first;
+
+            if (!readOrReport(hIndexFile, pPiece, indexHeader.index_offset + Abr::indexRecordsSize(first), length)) {
+                std::cerr << "Failed to read index records from file " << indexPath << std::endl;
+                return false;
+            }
+            crc = crc32c::Extend(crc, reinterpret_cast<const uint8_t *>(pPiece), length);
+            digest.update(pPiece, length);
+            first += count;
+        }
+
+        if (crc != indexHeader.index_crc32c) {
+            std::cerr << "Index records CRC32C mismatch in file " << indexPath << std::endl;
+            return false;
+        }
+    }
+
+    return digest.finish(m_info.indexDigest);
+}
+
+bool Abr::RestoreCore::checkRecords(const std::string &indexPath, const Abr::IndexHeader &indexHeader) const
+{
+    uint64_t stored = 0;
+    uint64_t original = 0;
+    uint64_t end = 0;
+    bool inOrder = true;
+
+    // Reserved bytes are not looked at: the first versions of the software left them unset.
+    for (uint32_t i = 0; i < m_numIndexRecords; i++) {
+        const auto &record = m_pIndexRecords[i];
+        const auto refuse = [&](const std::string &reason) {
+            std::cerr << "Error: index record " << i << " in file " << indexPath << " " << reason << std::endl;
+            return false;
+        };
+
+        // The format reserves file_id for backups split across several data files, but only one data file is ever
+        // written and only that one is opened. A record of another file would be read from the wrong place.
+        if (record.file_id != 0) {
+            return refuse("refers to data file " + std::to_string(record.file_id)
+                          + ", only single data file backups are supported");
+        }
+        if (record.orig_length == 0 || record.chunk_length == 0) {
+            return refuse("has no length");
+        }
+        if (record.orig_offset > indexHeader.image_size
+            || record.orig_length > indexHeader.image_size - record.orig_offset) {
+            return refuse("lies outside of the disk, which has " + std::to_string(indexHeader.image_size) + " bytes");
+        }
+        // Chunks are stored one after another, so a record that starts anywhere else was not written this way
+        if (record.chunk_offset != stored) {
+            return refuse("has its data at offset " + std::to_string(record.chunk_offset)
+                          + " of the data file, where the chunk before it ends at " + std::to_string(stored));
+        }
+
+        inOrder = inOrder && record.orig_offset >= end;
+        end = record.orig_offset + record.orig_length;
+        stored += record.chunk_length;
+        original += record.orig_length;
+    }
+
+    if (original != indexHeader.orig_data_size || stored != indexHeader.stored_data_size) {
+        std::cerr << "Error: the index records in file " << indexPath << " hold " << original << " bytes stored in " << stored
+                  << ", and the header says " << indexHeader.orig_data_size << " stored in "
+                  << indexHeader.stored_data_size << std::endl;
+        return false;
+    }
+
+    // Records in the order of the disk, as the tools write them, were compared above. The format takes any other order.
+    return inOrder || checkOverlaps(indexPath);
+}
+
+bool Abr::RestoreCore::checkOverlaps(const std::string &indexPath) const
+{
+    std::vector<uint32_t> order;
+    try {
+        order.resize(m_numIndexRecords);
+    } catch (const std::bad_alloc &) {
+        std::cerr << "Memory alloc error!\n";
+        return false;
+    }
+
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) {
+        return m_pIndexRecords[a].orig_offset < m_pIndexRecords[b].orig_offset;
+    });
+
+    for (size_t i = 1; i < order.size(); i++) {
+        const auto &before = m_pIndexRecords[order[i - 1]];
+        if (m_pIndexRecords[order[i]].orig_offset < before.orig_offset + before.orig_length) {
+            std::cerr << "Error: index records " << order[i - 1] << " and " << order[i] << " in file " << indexPath
+                      << " hold the same part of the disk" << std::endl;
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Abr::RestoreCore::open(const std::string &path, const std::string &name, const std::string decryptionKey)
 {
     std::string indexPath = join_backup_path(path, name) + Abr::INDEX_FILE_EXT;
@@ -1003,55 +1189,14 @@ bool Abr::RestoreCore::open(const std::string &path, const std::string &name, co
     m_path = path;
     m_name = name;
    
-    m_numIndexRecords = indexHeader.index_count;
-    uint32_t indexSize = m_numIndexRecords * Abr::INDEX_FILE_RECORD_SIZE;
-
-    // Read indexes. A backup that stored nothing - an image without any data, or
-    // a no-change incremental - has none of them, and is a valid backup with an
-    // empty data file.
-    if (m_numIndexRecords) {
-        m_pIndexRecords = new (std::nothrow) Abr::IndexRecord[m_numIndexRecords];
-        if (!m_pIndexRecords) {
-            std::cerr << "Memory alloc error!\n";
-            closeFile(hIndexFile);
-            return false;
-        }
-
-        if (!readOrReport(hIndexFile, m_pIndexRecords, indexHeader.index_offset, indexSize)) {
-            std::cerr << "Failed to read index records from file " << indexPath << std::endl;
-            delete[] m_pIndexRecords;
-            m_pIndexRecords = nullptr;
-            closeFile(hIndexFile);
-            return false;
-        }
-    }
-
+    const bool recordsRead = readRecords(hIndexFile, indexPath, indexHeader);
     closeFile(hIndexFile);
 
-    // A backup without records has no index checksum to check: the writer leaves the field zero then.
-    if (indexSize > 0) {
-        uint32_t computedIndexCrc = 0;
-        computedIndexCrc = crc32c::Crc32c(reinterpret_cast<const uint8_t *>(m_pIndexRecords), indexSize);
-        if (computedIndexCrc != indexHeader.index_crc32c) {
-            std::cerr << "Index records CRC32C mismatch in file " << indexPath << std::endl;
-            delete[] m_pIndexRecords;
-            m_pIndexRecords = nullptr;
-            return false;
-        }
-    }
-
-    // The format reserves file_id for backups split across several data files, but only one data file is ever
-    // written and only that one is opened below. A record pointing into another file would be read from the wrong
-    // place, so such a backup is refused rather than restored with wrong data.
-    for (uint32_t i = 0; i < m_numIndexRecords; i++) {
-        if (m_pIndexRecords[i].file_id != 0) {
-            std::cerr << "Index record " << i << " in file " << indexPath << " refers to data file "
-                      << static_cast<unsigned>(m_pIndexRecords[i].file_id)
-                      << ", only single data file backups are supported" << std::endl;
-            delete[] m_pIndexRecords;
-            m_pIndexRecords = nullptr;
-            return false;
-        }
+    if (!recordsRead || !checkRecords(indexPath, indexHeader)) {
+        delete[] m_pIndexRecords;
+        m_pIndexRecords = nullptr;
+        m_numIndexRecords = 0;
+        return false;
     }
 
     std::string dataPath = join_backup_path(path, name) + Abr::DATA_FILE_EXT;
@@ -1074,7 +1219,7 @@ bool Abr::RestoreCore::getDataRanges(std::vector<Range> &ranges)
 
     Abr::IndexRecord *pRecord = m_pIndexRecords;
 
-    for (int i = 0; i < m_numIndexRecords; i++) {
+    for (uint32_t i = 0; i < m_numIndexRecords; i++) {
         ranges.emplace_back(Range(pRecord[i].orig_offset, pRecord[i].orig_length));
     }
 
@@ -1345,6 +1490,40 @@ bool Abr::RestoreCore::decodeStored(uint32_t rangeIndex, const void *pStored, vo
     return checkKeyMatches(rangeIndex) && checkChunk(rangeIndex, pStored)
         && decodeChunk(rangeIndex, static_cast<const char *>(pStored), pDataBuf,
                        m_pIndexRecords[rangeIndex].orig_length, 0);
+}
+
+Abr::DataFileCheck Abr::RestoreCore::checkDataFile(std::string &reason)
+{
+    // The chunks fill the data file from its start to its end, so their checksums give the one of the whole file
+    uint64_t size = 0;
+    Abr::Crc32cJoiner joiner;
+    for (uint32_t i = 0; i < m_numIndexRecords; i++) {
+        size += m_pIndexRecords[i].chunk_length;
+        joiner.add(m_pIndexRecords[i].chunk_crc32c, m_pIndexRecords[i].chunk_length);
+    }
+
+    StoredFileState state;
+    if (!fileState(m_hDataFile, state, reason)) {
+        return DataFileCheck::FAILED;
+    }
+
+    if (state.size != size) {
+        reason = "the data file has " + std::to_string(state.size) + " bytes, and its index describes "
+            + std::to_string(size);
+        return DataFileCheck::DIFFERS;
+    }
+    if (size == 0 || (state.crc32c && *state.crc32c == joiner.crc())) {
+        return DataFileCheck::MATCHES;
+    }
+    if (state.crc32c && state.crcOfWholeFile) {
+        reason = "the checksum the storage took of the data file is not the one its index gives";
+        return DataFileCheck::DIFFERS;
+    }
+
+    reason = state.crc32c
+        ? "the storage has another checksum than the one of the right data, but does not say that it is of the whole file"
+        : "the storage has no checksum of the whole data file";
+    return DataFileCheck::NOT_CHECKED;
 }
 
 bool Abr::RestoreCore::remove()

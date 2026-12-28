@@ -38,7 +38,12 @@
 #include <aws/s3/model/CompleteMultipartUploadRequest.h>
 #include <aws/s3/model/AbortMultipartUploadRequest.h>
 #include <aws/s3/model/ListMultipartUploadsRequest.h>
+#include <aws/core/utils/HashingUtils.h>
 #include <aws/core/utils/stream/PreallocatedStreamBuf.h>
+
+#include <openssl/evp.h>
+
+#include "crc32c/crc32c.h"
 
 namespace
 {
@@ -234,6 +239,8 @@ namespace Abr
 
         bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength,
                       std::string &error, const std::atomic<bool> *pStop) override;
+
+        bool fileState(Handle hFile, StoredFileState &state, std::string &error) override;
 
         bool closeFile(Handle hFile) override;
 
@@ -1355,11 +1362,28 @@ public:
     bool m_isMultiPart;
 
     Aws::String m_uploadID;
-    
+    bool m_checksums = false; // the storage was asked to keep a CRC32C of the whole object
+    bool m_partsConfirmed = true; // it said of every part so far that it took the checksum
+
     int m_nextPartNumber = 1;
 
     Aws::Vector<Aws::S3::Model::CompletedPart> m_parts;
 };
+
+// A checksum as S3 writes it: its 4 bytes from the highest to the lowest, in Base64
+static Aws::String checksumText(uint32_t crc)
+{
+    const unsigned char bytes[] = { static_cast<unsigned char>(crc >> 24), static_cast<unsigned char>(crc >> 16),
+                                    static_cast<unsigned char>(crc >> 8), static_cast<unsigned char>(crc) };
+    return Aws::Utils::HashingUtils::Base64Encode(Aws::Utils::ByteBuffer(bytes, sizeof(bytes)));
+}
+
+// Whether an answer says that the storage does not take the request as it is, and not that it is busy or denies access
+static bool refusesRequest(Aws::Http::HttpResponseCode status)
+{
+    return status == Aws::Http::HttpResponseCode::BAD_REQUEST
+        || status == Aws::Http::HttpResponseCode::NOT_IMPLEMENTED;
+}
 
 Handle Abr::S3Backup::createFile(const std::string &fullName, bool partialWrite)
 {
@@ -1382,7 +1406,24 @@ Handle Abr::S3Backup::createFile(const std::string &fullName, bool partialWrite)
         request.SetKey(pFile->m_filename);
         S3BackupManager::applyRetention(m_retention, request);
 
+        // The storage checks each part against its checksum, and joins them to the one of the whole object, which a
+        // later check compares with the index.
+        // It does not keep them for every upload, so it is asked for them here.
+        request.SetChecksumAlgorithm(Aws::S3::Model::ChecksumAlgorithm::CRC32C);
+        request.SetChecksumType(Aws::S3::Model::ChecksumType::FULL_OBJECT);
+        pFile->m_checksums = true;
+
         auto outcome = pClient->CreateMultipartUpload(request);
+
+        // A storage that does not know them mostly ignores them, and may also refuse the request
+        if (!outcome.IsSuccess() && refusesRequest(outcome.GetError().GetResponseCode())) {
+            Aws::S3::Model::CreateMultipartUploadRequest plainRequest;
+            plainRequest.SetBucket(m_pManager->getFolder());
+            plainRequest.SetKey(pFile->m_filename);
+            S3BackupManager::applyRetention(m_retention, plainRequest);
+            pFile->m_checksums = false;
+            outcome = pClient->CreateMultipartUpload(plainRequest);
+        }
 
         if (outcome.IsSuccess()) {
             pFile->m_uploadID = outcome.GetResult().GetUploadId();
@@ -1435,6 +1476,10 @@ bool Abr::S3Backup::writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength)
         request.SetUploadId(pFile->m_uploadID);
         request.SetPartNumber(pFile->m_nextPartNumber++);
         request.SetBody(data);
+        if (pFile->m_checksums) {
+            // The SDK calculates it while it sends the part
+            request.SetChecksumAlgorithm(Aws::S3::Model::ChecksumAlgorithm::CRC32C);
+        }
 
         auto outcome = pClient->UploadPart(request);
 
@@ -1446,6 +1491,11 @@ bool Abr::S3Backup::writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength)
         Aws::S3::Model::CompletedPart part;
         part.SetPartNumber(request.GetPartNumber());
         part.SetETag(outcome.GetResult().GetETag());
+        if (pFile->m_checksums) {
+            const uint32_t crc = crc32c::Crc32c(static_cast<const uint8_t*>(pDataBuf), dataLength);
+            part.SetChecksumCRC32C(checksumText(crc));
+            pFile->m_partsConfirmed = pFile->m_partsConfirmed && !outcome.GetResult().GetChecksumCRC32C().empty();
+        }
         pFile->m_parts.push_back(part);
 
         setPartSize(pFile->m_nextPartNumber);
@@ -1554,6 +1604,22 @@ bool Abr::S3Backup::closeFile(Handle hFile, bool bDelete)
 
         auto outcome = pClient->CompleteMultipartUpload(request);
 
+        // A storage that took the checksums of the parts wants them named here, and Garage 1 does so without having
+        // said that it took them. Any other storage is expected to pass over them. One that refuses the request for
+        // them gets it without.
+        if (!outcome.IsSuccess() && pFile->m_checksums && !pFile->m_partsConfirmed
+            && refusesRequest(outcome.GetError().GetResponseCode())) {
+            for (auto &part : pFile->m_parts) {
+                part = Aws::S3::Model::CompletedPart().WithPartNumber(part.GetPartNumber()).WithETag(part.GetETag());
+            }
+            completedMultipartUpload.SetParts(pFile->m_parts);
+            request.SetMultipartUpload(completedMultipartUpload);
+            auto second = pClient->CompleteMultipartUpload(request);
+            if (second.IsSuccess()) {
+                outcome = std::move(second);
+            }
+        }
+
         if (!outcome.IsSuccess()) {
             // A failed completion leaves the object absent or truncated. Return
             // failure so the backup is reported as failed instead of silently
@@ -1643,6 +1709,43 @@ bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uin
         return false;
     }
 
+    return true;
+}
+
+bool Abr::S3Restore::fileState(Handle hFile, StoredFileState &state, std::string &error)
+{
+    S3FileHandle *pFile = static_cast<S3FileHandle*>(hFile);
+    auto pClient = static_cast<S3BackupManager*>(&*m_pManager)->getS3Client();
+
+    Aws::S3::Model::HeadObjectRequest request;
+    request.SetBucket(m_pManager->getFolder());
+    request.SetKey(pFile->m_filename);
+    request.SetChecksumMode(Aws::S3::Model::ChecksumMode::ENABLED);
+
+    auto outcome = pClient->HeadObject(request);
+    if (!outcome.IsSuccess()) {
+        const auto &failure = outcome.GetError();
+        // The answer to a HEAD request has no text, so the SDK has none to give either
+        error = "the storage did not tell about '" + pFile->m_filename + "': "
+            + (failure.GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND
+                   ? std::string("there is no such object")
+                   : std::string(failure.GetMessage().c_str()));
+        return false;
+    }
+
+    const auto &result = outcome.GetResult();
+    state.size = static_cast<uint64_t>(result.GetContentLength());
+
+    // The value is 4 bytes in 8 characters of Base64.
+    // A checksum made of the parts' checksums has the number of parts after it, so it is longer.
+    const auto &checksum = result.GetChecksumCRC32C();
+    uint8_t bytes[6];
+    if (checksum.size() == 8 && checksum.compare(6, 2, "==") == 0
+        && EVP_DecodeBlock(bytes, reinterpret_cast<const uint8_t *>(checksum.data()), 8) == sizeof(bytes)) {
+        state.crc32c = static_cast<uint32_t>(bytes[0]) << 24 | static_cast<uint32_t>(bytes[1]) << 16
+            | static_cast<uint32_t>(bytes[2]) << 8 | static_cast<uint32_t>(bytes[3]);
+        state.crcOfWholeFile = result.GetChecksumType() == Aws::S3::Model::ChecksumType::FULL_OBJECT;
+    }
     return true;
 }
 

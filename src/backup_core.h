@@ -9,6 +9,8 @@
 #include "abr_backup.h"
 #include "abr_backup_format.h"
 
+#include <optional>
+
 typedef void* Handle;
 
 // Joins a repository sub-path and a backup name into "path/name", or into just
@@ -96,6 +98,7 @@ namespace Abr
         std::string m_name;
 
         std::vector<Abr::IndexRecord> m_indexRecords;
+        uint32_t m_maxIndexRecords = Abr::INDEX_FILE_MAX_RECORDS; // a backup that needs more of them fails
 
         std::unique_ptr<char[]> m_dataBuf; // buffer for data chunks, at least m_maxWriteSize in size
         uint64_t m_dataBufSize = 0;
@@ -117,6 +120,21 @@ namespace Abr
 
         uint8_t m_cryptoKey[32]; // data encryption key for AES-256-GCM
         uint8_t m_cryptoIV[16];
+    };
+
+    //
+    // What a storage tells about a file without a read of its data
+    //
+    struct StoredFileState
+    {
+        uint64_t size = 0;
+
+        // The CRC32C the storage keeps with the file, if any
+        std::optional<uint32_t> crc32c;
+
+        // The storage says that the checksum is the one of the whole file. Without that it may be one of its parts'
+        // checksums, so a value that differs proves nothing.
+        bool crcOfWholeFile = false;
     };
 
     class RestoreCore : public Abr::IRestore
@@ -163,6 +181,8 @@ namespace Abr
 
         bool checkStored(uint32_t rangeIndex, const void *pStored) override;
 
+        DataFileCheck checkDataFile(std::string &reason) override;
+
         KeyCheck keyCheck() override {
             return m_keyCheck;
         }
@@ -179,6 +199,9 @@ namespace Abr
         virtual bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength,
                               std::string &error, const std::atomic<bool> *pStop) = 0;
 
+        // Asks the storage about an open file. What went wrong is told in error.
+        virtual bool fileState(Handle hFile, StoredFileState &state, std::string &error) = 0;
+
         virtual bool closeFile(Handle hFile) = 0;
 
         virtual bool deleteFile(const std::string &fullName) = 0;
@@ -188,6 +211,16 @@ namespace Abr
     private:
         // Reads the header of an open index file, checks it and takes what getInfo() reports from it
         bool readHeader(Handle hIndexFile, const std::string &indexPath, Abr::IndexHeader &indexHeader);
+
+        // Reads the records of an open index file, checks them and takes the digest of the whole index
+        bool readRecords(Handle hIndexFile, const std::string &indexPath, const Abr::IndexHeader &indexHeader);
+
+        // Refuses records that do not describe one data file of the image, as a changed index may hold with checksums
+        // that match
+        bool checkRecords(const std::string &indexPath, const Abr::IndexHeader &indexHeader) const;
+
+        // Refuses records that give a part of the image twice
+        bool checkOverlaps(const std::string &indexPath) const;
 
         // readFile() with its failure reported
         bool readOrReport(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength);
@@ -210,6 +243,7 @@ namespace Abr
 
         Abr::IndexRecord *m_pIndexRecords = nullptr;
         uint32_t m_numIndexRecords = 0;
+        uint32_t m_recordsPerRead = 0x200000; // the records are read in pieces of up to 64 MiB
 
         Handle m_hDataFile = nullptr; // handle of the data file
 

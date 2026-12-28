@@ -69,6 +69,20 @@ namespace Abr
         uint64_t orig_data_size; // total size of the original data in bytes
 
         uint64_t stored_data_size; // total size of the stored and optionally compressed data in bytes
+
+        // SHA-256 of the whole index, header and records, in lower case hex.
+        // It is set once a backup is finalized and when one is opened, and stays empty where the header alone was read.
+        // The index holds a checksum of every chunk, so a caller that keeps this value apart from the backup can tell
+        // the backup from another one and from a changed one.
+        std::string indexDigest;
+    };
+
+    // What comparing the data file with the index found out, without a read of the file
+    enum class DataFileCheck {
+        NOT_CHECKED, // the size is right, and the storage has no checksum of the whole file to compare
+        MATCHES, // the storage was given the data that the index describes, which does not say it still holds it intact
+        DIFFERS, // the file is not the one that the index describes
+        FAILED // the storage did not tell
     };
 
     //
@@ -134,6 +148,10 @@ namespace Abr
 
         // Whether the stored chunk of a data range matches its checksum, without a report
         virtual bool checkStored(uint32_t, const void *) { return false; }
+
+        // Compares the size of the data file, and the checksum the storage took when it got the file, with the index.
+        // One request serves a file of any size. With anything but MATCHES, reason says what was found.
+        virtual DataFileCheck checkDataFile(std::string & /*reason*/) { return DataFileCheck::NOT_CHECKED; }
 
         // Whether the key given on opening is the key of the backup.
         // A backup opened with a key that does not match stays open for everything but its data.

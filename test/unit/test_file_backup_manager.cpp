@@ -1181,6 +1181,29 @@ namespace
         EXPECT_FALSE(fs::exists(orphan));
     }
 
+    TEST_F(FileBackupManagerTest, ADataFileOfAnotherSizeIsFoundWithoutReadingIt)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+        writeBackup(manager, ut::randomBuffer(0x10000, 1));
+
+        const auto check = [&](std::string &reason) {
+            std::shared_ptr<Abr::IRestore> restore;
+            EXPECT_TRUE(manager->openBackup(kPath, kName, restore));
+            const auto result = restore->checkDataFile(reason);
+            restore->close();
+            return result;
+        };
+
+        // A folder keeps no checksums, so the right size is no proof
+        std::string reason;
+        EXPECT_EQ(check(reason), Abr::DataFileCheck::NOT_CHECKED);
+
+        fs::resize_file(tempDir.path() / kPath / (kName + Abr::DATA_FILE_EXT), 0x8000);
+        EXPECT_EQ(check(reason), Abr::DataFileCheck::DIFFERS);
+        EXPECT_EQ(reason, "the data file has 32768 bytes, and its index describes 65536");
+    }
+
     TEST_F(FileBackupManagerTest, ReportsNoImmutability)
     {
         auto manager = openManager();

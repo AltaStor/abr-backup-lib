@@ -673,4 +673,143 @@ namespace
         EXPECT_FALSE(newRestore()->open(kPath, kName));
         EXPECT_EQ(repo.openHandles, 0) << "the index file handle was leaked";
     }
+
+    //
+    // The index as a whole.
+    // Whoever changes an index can also write the checksums that match, so these tests do.
+    //
+
+    TEST_F(RestoreCoreTest, OpenTellsTheDigestOfTheIndex)
+    {
+        writeBackup(ut::defaultInfo(), {});
+        auto empty = newRestore();
+        ASSERT_TRUE(empty->open(kPath, kName));
+        EXPECT_EQ(empty->getInfo().indexDigest, indexSha256());
+        empty->close();
+
+        std::vector<NamedRange> ranges;
+        for (uint32_t i = 0; i < 7; ++i) {
+            ranges.push_back({ i * 0x10000, ut::randomBuffer(0x1000, i + 1) });
+        }
+        writeBackup(ut::defaultInfo(), ranges, "", "seven");
+
+        // However many reads it takes
+        for (uint32_t recordsPerRead : { 1, 3, 7, 1000 }) {
+            auto restore = newRestore();
+            restore->setRecordsPerRead(recordsPerRead);
+            ASSERT_TRUE(restore->open(kPath, "seven")) << recordsPerRead;
+            EXPECT_EQ(restore->getInfo().indexDigest, indexSha256("seven")) << recordsPerRead;
+            for (uint32_t i = 0; i < ranges.size(); ++i) {
+                std::vector<char> data(0x1000);
+                ASSERT_TRUE(restore->loadDataRange(i, data.data(), 0x1000, 0));
+                EXPECT_EQ(data, ranges[i].second) << recordsPerRead << ", range " << i;
+            }
+            restore->close();
+        }
+    }
+
+    TEST_F(RestoreCoreTest, AnIndexCutShortIsRefusedInAnyPiece)
+    {
+        buildDefaultBackup();
+        repo.find(indexFile())->pop_back();
+
+        ut::CerrCapture cerr;
+        auto restore = newRestore();
+        restore->setRecordsPerRead(1);
+        EXPECT_FALSE(restore->open(kPath, kName));
+        EXPECT_TRUE(cerr.contains("Failed to read index records")) << cerr.text();
+    }
+
+    TEST_F(RestoreCoreTest, TheHeaderAloneGivesNoDigest)
+    {
+        buildDefaultBackup();
+        auto restore = newRestore();
+        ASSERT_TRUE(restore->readInfo(kPath, kName));
+        EXPECT_EQ(restore->getInfo().indexDigest, "");
+    }
+
+    TEST_F(RestoreCoreTest, OnlyTheDigestTellsRecordsThatChangedPlaces)
+    {
+        buildDefaultBackup();
+        const std::string digest = indexSha256();
+
+        // Each block goes to the place of the other one, which breaks no rule of the format
+        rewriteRecord(0, [](Abr::IndexRecord &record) { record.orig_offset = 0x8000; });
+        rewriteRecord(1, [](Abr::IndexRecord &record) { record.orig_offset = 0; });
+
+        auto restore = newRestore();
+        ASSERT_TRUE(restore->open(kPath, kName));
+        EXPECT_NE(restore->getInfo().indexDigest, digest);
+        restore->close();
+    }
+
+    TEST_F(RestoreCoreTest, OpenRefusesRecordsThatDoNotDescribeTheDisk)
+    {
+        struct Case {
+            const char *what;
+            uint32_t record;
+            std::function<void(Abr::IndexRecord &)> change;
+            const char *message;
+        };
+        // The backup has 4 KiB at 0 and 4 KiB at 32 KiB of a disk of 32 MiB
+        const std::vector<Case> cases = {
+            { "no data of the disk", 1, [](auto &r) { r.orig_length = 0; }, "Error: index record 1 in file" },
+            { "no stored data", 0, [](auto &r) { r.chunk_length = 0; }, "has no length" },
+            { "starts after the disk", 1, [](auto &r) { r.orig_offset = 0x2000000; }, "lies outside of the disk" },
+            { "ends after the disk", 1, [](auto &r) { r.orig_offset = 0x1FFF001; }, "lies outside of the disk" },
+            { "wraps around", 1, [](auto &r) { r.orig_offset = ~uint64_t(0) - 0xFFF; }, "lies outside of the disk" },
+            { "leaves a gap in the data", 1, [](auto &r) { r.chunk_offset = 0x1001; }, "ends at 4096" },
+            { "has the data of another", 1, [](auto &r) { r.chunk_offset = 0; }, "at offset 0 of the data file" },
+            { "starts within the data", 0, [](auto &r) { r.chunk_offset = 0x10; }, "ends at 0" },
+            { "the same place", 1, [](auto &r) { r.orig_offset = 0; }, "hold the same part of the disk" },
+            { "overlaps by a byte", 1, [](auto &r) { r.orig_offset = 0xFFF; }, "records 0 and 1" },
+            { "more of the disk", 1, [](auto &r) { r.orig_length = 0x2000; }, "hold 12288 bytes stored in 8192" },
+            { "less stored data", 1, [](auto &r) { r.chunk_length = 0xFFF; }, "the header says 8192 stored in 8192" },
+        };
+
+        buildDefaultBackup();
+        const auto intact = *repo.find(indexFile());
+
+        for (const Case &item : cases) {
+            *repo.find(indexFile()) = intact;
+            rewriteRecord(item.record, item.change);
+
+            ut::CerrCapture cerr;
+            EXPECT_FALSE(newRestore()->open(kPath, kName)) << item.what;
+            EXPECT_TRUE(cerr.contains(item.message)) << item.what << ": " << cerr.text();
+            EXPECT_TRUE(cerr.contains(indexFile())) << item.what << ": " << cerr.text();
+        }
+    }
+
+    TEST_F(RestoreCoreTest, OpenTakesRecordsInAnyOrderOfTheDisk)
+    {
+        const auto first = ut::randomBuffer(0x1000, 1);
+        const auto second = ut::randomBuffer(0x1000, 2);
+        const auto third = ut::randomBuffer(0x1000, 3);
+        writeBackup(ut::defaultInfo(), { { 0x2000, first }, { 0x0, second }, { 0x1000, third } });
+
+        auto restore = newRestore();
+        ASSERT_TRUE(restore->open(kPath, kName));
+        std::vector<char> data(0x1000);
+        ASSERT_TRUE(restore->loadDataRange(1, data.data(), 0x1000, 0));
+        EXPECT_EQ(data, second);
+        restore->close();
+
+        // The third block now has a byte of the second and one of the first
+        rewriteRecord(2, [](Abr::IndexRecord &record) { record.orig_offset = 0xFFF; });
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(newRestore()->open(kPath, kName));
+        EXPECT_TRUE(cerr.contains("index records 1 and 2")) << cerr.text();
+    }
+
+    TEST_F(RestoreCoreTest, OpenTakesReservedBytesThatAreNotZero)
+    {
+        // The first versions stored whatever their memory held there
+        buildDefaultBackup();
+        rewriteRecord(0, [](Abr::IndexRecord &record) { record.reserved[1] = 0x5A; });
+
+        auto restore = newRestore();
+        EXPECT_TRUE(restore->open(kPath, kName));
+        restore->close();
+    }
 }

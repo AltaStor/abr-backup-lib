@@ -165,3 +165,13 @@ TEST(IndexFormat, RecordsLeaveNothingOfTheMemoryTheyAreBuiltIn)
     const unsigned char zeros[sizeof(IndexRecord)] = {};
     EXPECT_EQ(std::memcmp(empty, zeros, sizeof(IndexRecord)), 0) << "a default record is all zeros";
 }
+
+TEST(IndexFormat, TheSizeOfTheRecordsIsCountedIn64Bits)
+{
+    // 134,217,727 records are the most whose size fits into 32 bits. One more takes 4 GiB, which is 0 in 32 bits.
+    EXPECT_EQ(Abr::indexRecordsSize(134'217'727), 0xFFFFFFE0u);
+    EXPECT_EQ(Abr::indexRecordsSize(134'217'728), uint64_t(1) << 32);
+    EXPECT_EQ(Abr::indexRecordsSize(UINT32_MAX), 32 * uint64_t(UINT32_MAX));
+
+    EXPECT_EQ(Abr::INDEX_FILE_MAX_RECORDS, 134'217'727u);
+}

@@ -26,6 +26,7 @@ namespace fs = std::filesystem;
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -94,6 +95,8 @@ namespace Abr
 
         bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength,
                       std::string &error, const std::atomic<bool> *pStop) override;
+
+        bool fileState(Handle hFile, StoredFileState &state, std::string &error) override;
 
         bool closeFile(Handle hFile) override;
 
@@ -1005,6 +1008,30 @@ bool Abr::FileRestore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, u
         }
         done += count;
     }
+
+    return true;
+}
+
+// A folder keeps no checksum of its files, so the size is all there is to tell
+bool Abr::FileRestore::fileState(Handle hFile, StoredFileState &state, std::string &error)
+{
+    auto *pFile = static_cast<RestoreFile*>(hFile);
+
+#ifdef _WIN32
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(pFile->handle, &size)) {
+        error = "the size of '" + pFile->path + "' cannot be read: " + lastErrorText(GetLastError());
+        return false;
+    }
+    state.size = static_cast<uint64_t>(size.QuadPart);
+#else
+    struct stat info;
+    if (::fstat(pFile->fd, &info) != 0) {
+        error = "the size of '" + pFile->path + "' cannot be read: " + errnoText(errno);
+        return false;
+    }
+    state.size = static_cast<uint64_t>(info.st_size);
+#endif
 
     return true;
 }

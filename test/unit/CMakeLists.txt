@@ -31,6 +31,7 @@ add_executable(abr_unit_tests
     unit_main.cpp
     test_join_backup_path.cpp
     test_index_format.cpp
+    test_crc32c_combine.cpp
     test_backup_core.cpp
     test_restore_core.cpp
     test_compression.cpp

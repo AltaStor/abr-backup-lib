@@ -19,6 +19,16 @@ namespace Abr
     const uint32_t INDEX_FILE_RECORD_SIZE = 32;
     const uint32_t INDEX_FILE_MAX_FILES = 256;
 
+    // The size of an index's records in bytes, which does not fit into 32 bits for every number of them
+    constexpr uint64_t indexRecordsSize(uint64_t count)
+    {
+        return count * INDEX_FILE_RECORD_SIZE;
+    }
+
+    // The most records a backup is written with. The records of one more would take 4 GiB, and versions of the software
+    // up to 26.12 computed that size in 32 bits, so they would open the backup as one without most of its data.
+    const uint32_t INDEX_FILE_MAX_RECORDS = 0x7FFFFFF;
+
     // Costs of the Argon2id key derivation that new encrypted backups are written with: the memory in MiB and
     // the passes over it.
     // A reader takes the costs from the header of the backup, so that they can be raised without a new format.

@@ -930,4 +930,78 @@ namespace
 
         EXPECT_EQ(backup.findNonEmptyBlockLength(buf.data(), buf.size(), 0x1000), 0u);
     }
+
+    //
+    // The number of records, and the digest of the index
+    //
+
+    TEST_F(BackupCoreTest, ABackupTakesAsManyRecordsAsItsIndexHolds)
+    {
+        auto backup = newBackup();
+        backup->setMaxIndexRecords(3);
+        ASSERT_TRUE(backup->create(kPath, kName, ut::defaultInfo()));
+
+        for (uint64_t offset : { 0x0, 0x10000, 0x20000 }) {
+            auto block = ut::patternBuffer(0x1000, 0x1000);
+            ASSERT_TRUE(backup->saveDataRange(block.data(), 0x1000, offset));
+        }
+        EXPECT_TRUE(backup->finalizeBackup());
+        EXPECT_EQ(readRecords().size(), 3u);
+    }
+
+    TEST_F(BackupCoreTest, ABackupThatNeedsMoreRecordsFailsAndLeavesNothing)
+    {
+        auto info = ut::defaultInfo();
+        info.maxDataBlock = 0x1000;
+
+        ut::CerrCapture cerr;
+        {
+            auto backup = newBackup();
+            backup->setMaxIndexRecords(3);
+            ASSERT_TRUE(backup->create(kPath, kName, info));
+
+            // Four blocks in one range
+            auto data = ut::patternBuffer(0x4000, 0x4000);
+            EXPECT_FALSE(backup->saveDataRange(data.data(), 0x4000, 0));
+            EXPECT_EQ(backup->records().size(), 3u);
+        }
+        EXPECT_TRUE(cerr.contains("Error: backup 'daily' needs more than 3 data blocks, which is the most that the "
+                                  "index of a backup holds")) << cerr.text();
+        EXPECT_TRUE(repo.files.empty());
+    }
+
+    TEST_F(BackupCoreTest, TheIndexDigestIsKnownOnceTheBackupIsComplete)
+    {
+        // The digest of another backup, as a caller has it that copies one
+        auto info = ut::defaultInfo();
+        info.indexDigest = "the digest of another backup";
+
+        auto backup = newBackup();
+        ASSERT_TRUE(backup->create(kPath, kName, info));
+        auto block = ut::patternBuffer(0x1000, 0x1000);
+        ASSERT_TRUE(backup->saveDataRange(block.data(), 0x1000, 0));
+        EXPECT_EQ(backup->getInfo().indexDigest, "");
+
+        ASSERT_TRUE(backup->finalizeBackup());
+        EXPECT_EQ(backup->getInfo().indexDigest, indexSha256());
+    }
+
+    TEST_F(BackupCoreTest, ABackupWithoutDataHasAnIndexDigestToo)
+    {
+        auto backup = newBackup();
+        ASSERT_TRUE(backup->create(kPath, kName, ut::defaultInfo()));
+        ASSERT_TRUE(backup->finalizeBackup());
+        EXPECT_EQ(backup->getInfo().indexDigest, indexSha256());
+    }
+
+    TEST_F(BackupCoreTest, ABackupThatFailsHasNoIndexDigest)
+    {
+        repo.failWriteTo = indexFile();
+        auto backup = newBackup();
+        ASSERT_TRUE(backup->create(kPath, kName, ut::defaultInfo()));
+
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(backup->finalizeBackup());
+        EXPECT_EQ(backup->getInfo().indexDigest, "");
+    }
 }

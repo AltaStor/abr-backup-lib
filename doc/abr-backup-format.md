@@ -109,7 +109,7 @@ offset 4096    +------------------------------+  <- index_offset
 | 16 | 8 | `image_size` | Size of the original disk in bytes, which is `sectors × sector_size`. Readers get the sector count by dividing it by `sector_size`. |
 | 24 | 2 | `sector_size` | Logical sector size, `512` or `4096`. Readers reject anything else. |
 | 26 | 2 | `phy_sector_size` | Physical sector size, a non-zero multiple of `sector_size`. |
-| 28 | 4 | `index_count` | Number of index records. It can be `0`, for an empty disk or a no-change incremental. |
+| 28 | 4 | `index_count` | Number of index records. It can be `0`, for an empty disk or a no-change incremental. Writers store at most 134,217,727, see [Limitations](#limitations-and-compatibility-notes). |
 | 32 | 4 | `index_offset` | Offset of the first record from the start of the file. Always `4096` today, and readers seek to it. |
 | 36 | 4 | `index_crc32c` | CRC32C over all `32 × index_count` record bytes. `0` when there are no records. Readers check it whenever there are records. |
 | 40 | 4 | `min_data_block` | Minimum data block size the writer was given. `0` means no minimum. It raises the zero-block detection granularity, described below. |
@@ -121,8 +121,8 @@ offset 4096    +------------------------------+  <- index_offset
 | 56 | 8 | `reserved` | Must be zero. |
 | 64 | 32 | `encryption_key` | The wrapped data encryption key, when `encryption = 1`. Otherwise zero. See [Encryption](#encryption). |
 | 96 | 16 | `encryption_iv` | Random IV of this backup, when `encryption = 1`. Otherwise zero. With `key_wrap = 1` it is also the salt of the key derivation. |
-| 112 | 8 | `orig_data_size` | Sum of `orig_length` over all records, which is the bytes of data the backup holds. Statistics only. |
-| 120 | 8 | `stored_data_size` | Sum of `chunk_length` over all records, which equals the size of the data file. It counts the bytes after compression and encryption, GCM tags included. Statistics only. |
+| 112 | 8 | `orig_data_size` | Sum of `orig_length` over all records, which is the bytes of data the backup holds. Readers refuse a backup whose records add up to another number. |
+| 120 | 8 | `stored_data_size` | Sum of `chunk_length` over all records, which equals the size of the data file. It counts the bytes after compression and encryption, GCM tags included. Readers check it as well. |
 | 128 | 16 | `encryption_key_tag` | AES-GCM tag of `encryption_key`, when `key_wrap = 1`. Otherwise zero. |
 | 144 | 432 | `reserved1` | Must be zero. |
 | 576 | 3520 | `data_file_names` | List of NUL-terminated UTF-8 data file names. Today it always holds one entry, `<name>.abrd`, and the rest is zero. |
@@ -134,6 +134,13 @@ Records appear in the order the chunks were written, so `chunk_offset` increases
 without gaps.
 The tools write in increasing disk offset order, but readers do not depend on that.
 
+Readers refuse a backup in which a record
+
+- has an `orig_length` or a `chunk_length` of zero,
+- reaches past `image_size`,
+- has a `chunk_offset` other than the end of the chunk before it, or other than `0` in the first record,
+- covers a part of the disk that another record covers as well.
+
 | Offset | Size | Field | Description |
 | ---: | ---: | --- | --- |
 | 0 | 8 | `chunk_offset` | Byte offset of the chunk in the data file. |
@@ -142,7 +149,7 @@ The tools write in increasing disk offset order, but readers do not depend on th
 | 16 | 8 | `orig_offset` | Byte offset of the data in the original disk image. |
 | 24 | 4 | `orig_length` | Length of the data in the original image, before compression. A chunk therefore covers less than 4 GiB of the disk. |
 | 28 | 1 | `file_id` | Index into `data_file_names`. Always `0`; readers refuse a backup with any other value. |
-| 29 | 3 | `reserved` | Must be zero. |
+| 29 | 3 | `reserved` | Must be zero. Readers do not look at it, since the first versions of the software stored random bytes there. |
 
 A range of the disk that no record covers reads back as zeros in a full backup, and as *unchanged* in an incremental
 one.
@@ -263,11 +270,47 @@ the current protection.
 | `chunk_crc32c` | Stored chunk bytes | On every chunk read, and on `verify`, which does not decrypt |
 | GCM tag | Chunk ciphertext, for authenticity | On every decrypt |
 | Zstd size check | The decompressed length must equal `orig_length` | On every decompress |
+| Record check | The records describe one data file and parts of the disk that do not overlap, see [IndexRecord](#indexrecord-32-bytes) | When the backup is opened |
+| Index digest | The whole index | Where the caller has the digest of the backup it wants |
+| Data file check | The size of the data file, and its checksum where the storage keeps one | On a quick check |
 
 All checksums are CRC32C (Castagnoli).
 Readers check every one of them; a stored `0` is checked like any other value, never read as "not recorded".
 The CRCs detect accidental corruption only.
 The index carries no MAC, so only the chunk contents and the wrapped data key are authenticated.
+
+### Index digest
+
+The CRCs of an index can be written again by whoever changes it, and a complete backup in the place of another one has
+the right ones anyway.
+What tells either is a value kept outside of the repository: the **index digest**, which is the SHA-256 of
+the whole `.abri` file, header and records, in lower case hex, as `sha256sum` prints it.
+The index holds the CRC32C of every chunk, so the digest of the index stands for the data as well.
+
+The library calculates it when a backup is finalized and when one is opened, and reports it as
+`BackupInfo::indexDigest`.
+It is not stored in the backup.
+A caller records it with the job, and has a later restore, copy or check compare it.
+A CRC32C is no protection against someone who makes data to fit it, so in a backup without encryption the digest does
+not cover data that was changed to keep its checksums.
+
+### Data file check
+
+The chunks fill the data file, so the CRC32C of the whole file follows from the `chunk_crc32c` and `chunk_length` of
+the records alone.
+S3 storage can keep the CRC32C of an object, taken when the object arrived, and tells it on a `HEAD` request.
+A reader can compare the two with that one request, whatever the size of the backup:
+
+| Found | Result |
+| --- | --- |
+| The size of the data file is another one than `stored_data_size` | The data is not the one of this backup |
+| The checksums are equal, or the backup has no data | The storage was given the right data |
+| They differ, and the storage says that its value is the one of the whole object (`FULL_OBJECT`) | The data is not the one of this backup |
+| They differ, and the storage does not say what its value is of; or it has none | Not checked |
+
+Equal checksums prove that the right data was stored.
+They do not prove that the storage still holds it intact, which only a read of the data does.
+Storage without such checksums, and the file backend, can only compare the size.
 
 ## Full and incremental backups
 
@@ -287,13 +330,17 @@ The index carries no MAC, so only the chunk contents and the wrapped data key ar
 A backup becomes visible atomically, through its index:
 
 1. Create the index object, failing if it already exists, and the data object.
-   On S3 the data object is a multipart upload.
+   On S3 the data object is a multipart upload, for which the writer asks the storage to keep the CRC32C of the whole
+   object (`x-amz-checksum-algorithm: CRC32C`, `x-amz-checksum-type: FULL_OBJECT`).
+   Storage that refuses such an upload gets one without checksums.
    On the file backend the index is created as `<name>.abri.tmp`, failing if that file exists.
 2. Stream chunks into the data object.
    On S3 they are buffered into parts. S3 takes 10,000 of them in one upload, so their size is planned from the size of
    the disk: up to about 47 GiB every part is 5 to 8 MiB, and for a larger disk each part is a little larger than the
    one before it, at most 5 GiB.
    A disk over 47 TiB does not fit into one upload and is refused before anything is written.
+   Each part goes with its CRC32C, so storage that knows checksums refuses a part that arrives damaged.
+   Completing the upload names the checksums of all parts again, as such storage asks for.
 3. Close the data object.
    On S3 this completes the multipart upload.
    On the file backend the data file is flushed to stable storage.
@@ -337,7 +384,10 @@ Readers report the retention found on the `.abri` object as the backup's retenti
    Refuse a header with a reserved flag set, or with `key_wrap` set and no encryption or costs outside the limits.
    If the backup is encrypted, unwrap the DEK the way `key_wrap` says.
 3. Read `index_count × 32` bytes at `index_offset`, and check `index_crc32c` when there are records.
-   Refuse the backup if any record has a `file_id` other than `0`.
+   The size takes 64 bits: from 134,217,728 records on it is 4 GiB and more.
+   Refuse the backup if any record has a `file_id` other than `0`, if the records break one of the rules under
+   [IndexRecord](#indexrecord-32-bytes), or if they do not add up to `orig_data_size` and `stored_data_size`.
+   Compare the [index digest](#index-digest) with the one that was recorded, where there is one.
 4. Open `<name>.abrd`.
    The reader derives this name from the base name and does not consult `data_file_names`.
 5. For each record, read `chunk_length` bytes at `chunk_offset`, check `chunk_crc32c`, decrypt, decompress, and write
@@ -359,6 +409,12 @@ Readers report the retention found on the `.abri` object as the backup's retenti
   `file_id`, the `data_file_names` list and `INDEX_FILE_MAX_FILES = 256` anticipate a backup split across several
   data files.
   Writers always produce one data file; readers open only that one and refuse records with a non-zero `file_id`.
+- **A backup has at most 134,217,727 chunks.**
+  A writer that needs more fails and leaves nothing behind.
+  The records of one more would take 4 GiB, a size that versions of the software up to 26.12 computed in 32 bits:
+  they would open such a backup as one without most of its data.
+  The records stay in memory while a backup is written, 32 bytes each, and twice as much when the index is stored.
+  Readers take any number the header can hold.
 - **Write alignment is not recorded.**
   `BackupInfo.alignment` is validated at creation (1 MiB or less) but is not stored in the header and does not affect
   the layout.
@@ -373,6 +429,7 @@ Readers report the retention found on the `.abri` object as the backup's retenti
 ## Source references
 
 - [inc/abr_backup_format.h](../inc/abr_backup_format.h): the on-disk structures and constants
+- [src/crc32c_combine.h](../src/crc32c_combine.h): the checksum of the data file from the ones of its chunks
 - [src/backup_core.cpp](../src/backup_core.cpp): chunking, compression, encryption, the commit protocol and the reader
 - [src/file_backup.cpp](../src/file_backup.cpp), [src/s3_backup.cpp](../src/s3_backup.cpp): the storage backends
 - [test/unit/test_index_format.cpp](../test/unit/test_index_format.cpp): tests that pin the binary layout

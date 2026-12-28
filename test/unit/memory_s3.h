@@ -16,7 +16,10 @@
 #include <aws/core/http/HttpClientFactory.h>
 #include <aws/core/http/standard/StandardHttpRequest.h>
 #include <aws/core/http/standard/StandardHttpResponse.h>
+#include <aws/core/utils/HashingUtils.h>
 #include <aws/core/utils/memory/AWSMemory.h>
+
+#include "crc32c/crc32c.h"
 
 #include <algorithm>
 #include <iterator>
@@ -61,6 +64,28 @@ namespace ut
 
         // Answers a read of a range with the whole object, as a server that does not know ranges
         bool ignoresRanges = false;
+
+        // What the storage does with the checksums of an upload
+        enum class Checksums
+        {
+            WHOLE_OBJECT, // checks each part and keeps the checksum of the object, as AWS, MinIO and RustFS
+            WHOLE_OBJECT_UNTYPED, // the same, but does not say that the value is of the whole object, as Garage 2
+            PARTS_UNTYPED, // keeps a checksum of the parts' checksums and says neither that nor that it took them,
+                           // as Garage 1
+            IGNORED, // takes the request and knows nothing of them
+            NOT_NAMED, // knows nothing of them, and refuses to complete an upload that names them
+            REFUSED // refuses an upload that asks for them
+        };
+        Checksums checksums = Checksums::WHOLE_OBJECT;
+
+        // Changes one bit of the next part that arrives
+        bool damagesNextPart = false;
+
+        // Puts the body of one object in the place of another one's, with the checksum it was stored with
+        void replace(const std::string &key, const std::string &by)
+        {
+            m_objects.at(key).back() = m_objects.at(by).back();
+        }
 
         // Puts the newest version of an object under Object Lock, so that it cannot be deleted
         void hold(const std::string &key)
@@ -108,16 +133,18 @@ namespace ut
                 add(key, bodyOf(*request), false);
                 response->SetResponseCode(HttpResponseCode::OK);
             } else if (method == HttpMethod::HTTP_PUT && query.count("uploadId")) {
-                m_uploads[key] += bodyOf(*request);
-                response->AddHeader("ETag", "part");
-                response->SetResponseCode(HttpResponseCode::OK);
+                addPart(m_uploads[key], *request, *response);
             } else if (method == HttpMethod::HTTP_POST && query.count("uploadId")) {
-                add(key, m_uploads[key], false);
-                m_uploads.erase(key);
-                response->SetResponseCode(HttpResponseCode::OK);
-                writeBody(*response, "<CompleteMultipartUploadResult/>");
+                complete(key, *request, *response);
+            } else if (method == HttpMethod::HTTP_POST && query.count("uploads")
+                       && checksums == Checksums::REFUSED && request->HasHeader("x-amz-checksum-algorithm")) {
+                fail(*response, HttpResponseCode::NOT_IMPLEMENTED, "NotImplemented");
             } else if (method == HttpMethod::HTTP_POST && query.count("uploads")) {
                 // The parts of an upload come in order, and one upload of a key at a time
+                m_uploads[key] = Upload();
+                m_uploads[key].checksums = request->HasHeader("x-amz-checksum-algorithm")
+                    && request->GetHeaderValue("x-amz-checksum-algorithm") == "CRC32C"
+                    && request->GetHeaderValue("x-amz-checksum-type") == "FULL_OBJECT";
                 response->SetResponseCode(HttpResponseCode::OK);
                 writeBody(*response, "<InitiateMultipartUploadResult><UploadId>upload</UploadId>"
                                      "</InitiateMultipartUploadResult>");
@@ -149,7 +176,94 @@ namespace ut
             std::string body;
             bool deleteMarker = false;
             bool held = false;
+            Aws::String crc32c; // as a HEAD request tells it
+            bool crcOfWholeObject = false;
         };
+
+        // What the pending upload of a key holds so far
+        struct Upload
+        {
+            std::string body;
+            std::string partCrcs; // the 4 bytes of each part's checksum
+            std::vector<Aws::String> parts;
+            bool checksums = false;
+        };
+
+        static std::string crcBytes(const std::string &data)
+        {
+            const uint32_t crc = crc32c::Crc32c(data.data(), data.size());
+            return { static_cast<char>(crc >> 24), static_cast<char>(crc >> 16), static_cast<char>(crc >> 8),
+                     static_cast<char>(crc) };
+        }
+
+        static Aws::String base64(const std::string &bytes)
+        {
+            return Aws::Utils::HashingUtils::Base64Encode(Aws::Utils::ByteBuffer(
+                reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size()));
+        }
+
+        bool keepsChecksums() const
+        {
+            return checksums == Checksums::WHOLE_OBJECT || checksums == Checksums::WHOLE_OBJECT_UNTYPED
+                || checksums == Checksums::PARTS_UNTYPED;
+        }
+
+        void addPart(Upload &upload, const Request &request, Response &response)
+        {
+            std::string part = bodyOf(request);
+            const std::string sent = crcBytes(part);
+            if (damagesNextPart) {
+                damagesNextPart = false;
+                part[part.size() / 2] ^= 1;
+            }
+
+            // The SDK sends the checksum after the body and names its algorithm here
+            if (keepsChecksums() && request.HasHeader("x-amz-sdk-checksum-algorithm")) {
+                EXPECT_EQ(request.GetHeaderValue("x-amz-sdk-checksum-algorithm"), "CRC32C");
+                if (crcBytes(part) != sent) {
+                    fail(response, Aws::Http::HttpResponseCode::BAD_REQUEST, "BadDigest");
+                    return;
+                }
+                if (checksums != Checksums::PARTS_UNTYPED) {
+                    response.AddHeader("x-amz-checksum-crc32c", base64(sent));
+                }
+                upload.partCrcs += sent;
+                upload.parts.push_back(base64(sent));
+            }
+            upload.body += part;
+            response.AddHeader("ETag", "part");
+            response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+        }
+
+        void complete(const std::string &key, const Request &request, Response &response)
+        {
+            const Upload upload = m_uploads.at(key);
+
+            // The checksum of every part the storage took one with is named again
+            const std::string text = bodyOf(request);
+            const std::string element = "<ChecksumCRC32C>";
+            size_t at = text.find(element);
+            const bool named = at != std::string::npos;
+            bool right = !(named && checksums == Checksums::NOT_NAMED);
+            for (const auto &part : upload.parts) {
+                right = right && named && text.compare(at + element.size(), part.size(), part.c_str()) == 0;
+                at = right ? text.find(element, at + 1) : at;
+            }
+            if (!right) {
+                fail(response, Aws::Http::HttpResponseCode::BAD_REQUEST, "InvalidDigest");
+                return;
+            }
+
+            m_uploads.erase(key);
+            add(key, upload.body, false);
+            if (upload.checksums && keepsChecksums()) {
+                Version &version = m_objects.at(key).back();
+                version.crc32c = base64(crcBytes(checksums == Checksums::PARTS_UNTYPED ? upload.partCrcs : upload.body));
+                version.crcOfWholeObject = checksums == Checksums::WHOLE_OBJECT;
+            }
+            response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+            writeBody(response, "<CompleteMultipartUploadResult/>");
+        }
 
         // The answer to a HEAD request never has a body
         static void writeBody(Response &response, const std::string &body)
@@ -215,6 +329,15 @@ namespace ut
             }
 
             response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+            if (request.GetMethod() == Aws::Http::HttpMethod::HTTP_HEAD) {
+                response.AddHeader("content-length", std::to_string(body.size()).c_str());
+                if (!newest.crc32c.empty() && request.HasHeader("x-amz-checksum-mode")) {
+                    response.AddHeader("x-amz-checksum-crc32c", newest.crc32c);
+                    if (newest.crcOfWholeObject) {
+                        response.AddHeader("x-amz-checksum-type", "FULL_OBJECT");
+                    }
+                }
+            }
             if (!newest.id.empty()) {
                 response.AddHeader("x-amz-version-id", newest.id.c_str());
             }
@@ -257,7 +380,7 @@ namespace ut
         }
 
         std::map<std::string, std::vector<Version>> m_objects;
-        std::map<std::string, std::string> m_uploads; // what the pending upload of a key holds so far
+        std::map<std::string, Upload> m_uploads; // by key
         std::map<std::string, int> m_refusals;
         int m_lastId = 0;
     };

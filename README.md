@@ -27,7 +27,14 @@ and described field by field in [doc/abr-backup-format.md](doc/abr-backup-format
 The header, the record array and every chunk carry a CRC32C, and a reader
 checks all of them; a stored zero is checked like any other value rather
 than read as "no checksum". A reader also refuses a backup whose records
-point into a data file other than the single one it opens.
+do not describe one data file and the disk: records without a length, outside
+of the disk, over each other, with gaps in the data file, or that do not add
+up to the sizes in the header.
+
+A changed index can carry checksums that match. `BackupInfo::indexDigest`, the
+SHA-256 of the whole index, tells it from the one that was written: the
+library sets it when a backup is finalized and when one is opened, and
+a caller that recorded it elsewhere compares the two.
 
 A backup can be `full` or `incremental`; an incremental backup stores only
 the blocks that changed since its parent and is not restorable on its own.
@@ -60,6 +67,10 @@ The public interface lives in [inc/abr_backup.h](inc/abr_backup.h):
   - `getDataRanges(ranges)` — enumerate the stored (non-zero) ranges.
   - `loadDataRange(rangeIndex, buf, length, offset)` — read data back.
   - `checkDataRange(rangeIndex, tempBuf)` — verify a chunk's checksum.
+  - `checkDataFile(reason)` — compares the size of the data file, and the
+    checksum S3 storage took when it got the file, with the index, in one
+    request. It proves that the right data was stored, not that the storage
+    still holds it intact.
   - `keyCheck()` — whether the key given to `openBackup` is the key of
     the backup. A backup opens with a wrong key too, so that its header and
     its checksums can be read; its data stays closed.
@@ -129,6 +140,8 @@ apart. See [doc/abr-backup-format.md](doc/abr-backup-format.md#encryption).
   upload, whose parts are sized from the disk so that the 10,000 that S3
   takes hold it; a part is kept in memory until it is sent, and small
   backups of large disks keep small parts. A disk over 47 TiB is refused.
+  Each part is sent with its CRC32C, and the storage is asked to keep the one
+  of the whole object. Storage that does not know them works as well.
   With a region or an endpoint named, the client does not ask the EC2
   instance metadata service for a region, a question that outside EC2 only
   waits for a timeout.
@@ -171,6 +184,8 @@ GoogleTest-based tests that exercise the library's internals directly
 - `test_join_backup_path.cpp` — joining a path and a backup name.
 - `test_index_format.cpp` — binary layout of `IndexHeader`/`IndexRecord`
   matches the documented on-disk format.
+- `test_crc32c_combine.cpp` — the checksum of a file from the ones of its
+  pieces.
 - `test_backup_core.cpp` — backup creation: parameter validation (sector
   size, alignment, compression level, encryption, name length), refusing
   to overwrite, and empty-block elimination.
@@ -188,7 +203,9 @@ GoogleTest-based tests that exercise the library's internals directly
   initialization/permissions, listing, backup lifecycle, and metadata.
 - `test_s3_backup_manager.cpp` — the S3 backend, against an S3 storage in
   memory: deleting names that hold only metadata, and earlier versions;
-  creating a backup under a name that is taken or cannot be checked.
+  creating a backup under a name that is taken or cannot be checked; the
+  checksum of the data object, with storage that keeps it, ignores it, refuses
+  it, or tells one of the parts.
 - `test_backup_manager_factory.cpp` — `createBackupManager` mode
   dispatch and error handling.
 - `test_chain_decoder.cpp` — the chain plan, and `ChainDecoder` in both
@@ -196,7 +213,8 @@ GoogleTest-based tests that exercise the library's internals directly
   eviction, neighbouring chunks fetched with one read, failed and cancelled
   loads while chunks are in flight.
 - `test_backup_check.cpp` — `checkDataRanges`: merged reads, damage reported
-  for the damaged chunk alone, and a request to stop.
+  for the damaged chunk alone, and a request to stop; the check of the data
+  file by its size and checksum.
 
 Run them with:
 

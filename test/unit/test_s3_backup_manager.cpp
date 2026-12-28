@@ -5,6 +5,7 @@
 //
 // They check what a removal deletes, that a new backup never takes the place of a stored one, and that a read
 // gets over an error that lasts for a moment.
+// They also check what a backup finds out about its data object from the checksum the storage keeps with it.
 // A name may hold only a metadata blob, such as the manifest of a VM next to the backups of its disks.
 // Deleting it has to work without the index and the data that a backup of a disk has.
 //
@@ -318,5 +319,116 @@ namespace
         ut::CerrCapture cerr;
         EXPECT_FALSE(manager->openBackup(kPath, "small", restore));
         EXPECT_TRUE(cerr.contains("Error Getting object: the storage sent ")) << cerr.text();
+    }
+
+    //
+    // The checksum of the data object
+    //
+
+    class S3ChecksumTest : public S3BackupManagerTest
+    {
+    protected:
+        using Checksums = ut::MemoryS3::Checksums;
+
+        // A disk of 16 MiB full of data that does not compress, which is an upload of three parts
+        void writeLargeBackup(const std::string &name, uint32_t seed)
+        {
+            Abr::BackupInfo info = {};
+            info.sectors = kDisk / 512;
+            info.sectorSize = 512;
+            info.phySectorSize = 512;
+            info.maxDataBlock = 0x100000;
+            info.compression = 1;
+
+            auto disk = ut::randomBuffer(kDisk, seed);
+            std::shared_ptr<Abr::IBackup> backup;
+            ASSERT_TRUE(manager->createBackup(kPath, name, info, backup));
+            ASSERT_TRUE(backup->saveDataRange(disk.data(), kDisk, 0));
+            ASSERT_TRUE(backup->finalizeBackup());
+        }
+
+        Abr::DataFileCheck check(const std::string &name)
+        {
+            std::shared_ptr<Abr::IRestore> restore;
+            EXPECT_TRUE(manager->openBackup(kPath, name, restore));
+            m_reason.clear();
+            const auto result = restore->checkDataFile(m_reason);
+            restore->close();
+            return result;
+        }
+
+        static std::string dataKey(const std::string &name)
+        {
+            return kPath + "/" + name + Abr::DATA_FILE_EXT;
+        }
+
+        static constexpr uint32_t kDisk = 16 * 1024 * 1024;
+        std::string m_reason;
+    };
+
+    TEST_F(S3ChecksumTest, TheStorageKeepsTheChecksumTheIndexGives)
+    {
+        for (const Checksums kind : { Checksums::WHOLE_OBJECT, Checksums::WHOLE_OBJECT_UNTYPED }) {
+            storage->checksums = kind;
+            const std::string name = "disk-" + std::to_string(static_cast<int>(kind));
+            ASSERT_NO_FATAL_FAILURE(writeLargeBackup(name, 1));
+            EXPECT_EQ(check(name), Abr::DataFileCheck::MATCHES) << m_reason;
+        }
+    }
+
+    TEST_F(S3ChecksumTest, ABackupWorksWithStorageThatHasNoChecksumOfTheObject)
+    {
+        for (const Checksums kind : { Checksums::PARTS_UNTYPED, Checksums::IGNORED, Checksums::NOT_NAMED,
+                                      Checksums::REFUSED }) {
+            storage->checksums = kind;
+            const std::string name = "disk-" + std::to_string(static_cast<int>(kind));
+            ASSERT_NO_FATAL_FAILURE(writeLargeBackup(name, 1));
+            EXPECT_EQ(check(name), Abr::DataFileCheck::NOT_CHECKED) << name;
+            EXPECT_EQ(m_reason, kind == Checksums::PARTS_UNTYPED
+                                    ? "the storage has another checksum than the one of the right data, but does not "
+                                      "say that it is of the whole file"
+                                    : "the storage has no checksum of the whole data file");
+        }
+    }
+
+    TEST_F(S3ChecksumTest, TheDataOfAnotherBackupIsFound)
+    {
+        ASSERT_NO_FATAL_FAILURE(writeLargeBackup("monday", 1));
+        ASSERT_NO_FATAL_FAILURE(writeLargeBackup("tuesday", 2));
+
+        // Of the same size, so only the checksum tells them apart
+        storage->replace(dataKey("monday"), dataKey("tuesday"));
+        EXPECT_EQ(check("monday"), Abr::DataFileCheck::DIFFERS);
+        EXPECT_EQ(m_reason, "the checksum the storage took of the data file is not the one its index gives");
+        EXPECT_EQ(check("tuesday"), Abr::DataFileCheck::MATCHES);
+    }
+
+    TEST_F(S3ChecksumTest, APartThatArrivesDamagedFailsTheBackup)
+    {
+        storage->damagesNextPart = true;
+
+        Abr::BackupInfo info = {};
+        info.sectors = 0x1000;
+        info.sectorSize = 512;
+        info.phySectorSize = 512;
+
+        ut::CerrCapture cerr;
+        auto block = ut::randomBuffer(4096, 1);
+        std::shared_ptr<Abr::IBackup> backup;
+        ASSERT_TRUE(manager->createBackup(kPath, "disk", info, backup));
+        ASSERT_TRUE(backup->saveDataRange(block.data(), 4096, 0));
+        EXPECT_FALSE(backup->finalizeBackup());
+        EXPECT_TRUE(cerr.contains("BadDigest")) << cerr.text();
+        EXPECT_FALSE(isStored("disk"));
+    }
+
+    TEST_F(S3ChecksumTest, AMissingDataObjectIsToldFromAWrongOne)
+    {
+        ASSERT_TRUE(writeBackup("empty"));
+        EXPECT_EQ(check("empty"), Abr::DataFileCheck::MATCHES) << m_reason;
+
+        ASSERT_TRUE(manager->deleteFile(dataKey("empty")));
+        EXPECT_EQ(check("empty"), Abr::DataFileCheck::FAILED);
+        EXPECT_EQ(m_reason, "the storage did not tell about 'job/vm-01/empty.abrd': there is no such object");
     }
 }
