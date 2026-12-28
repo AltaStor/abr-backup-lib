@@ -154,6 +154,15 @@ namespace Abr
 
         bool checkDataRange(uint32_t rangeIndex, std::vector<char> &tempBuf) override;
 
+        bool getStoredRanges(std::vector<Range> &ranges) override;
+
+        bool readStored(uint64_t offset, uint32_t length, void *pBuf, std::string &error,
+                        const std::atomic<bool> &stop) override;
+
+        bool decodeStored(uint32_t rangeIndex, const void *pStored, void *pDataBuf) override;
+
+        bool checkStored(uint32_t rangeIndex, const void *pStored) override;
+
         KeyCheck keyCheck() override {
             return m_keyCheck;
         }
@@ -165,7 +174,10 @@ namespace Abr
     protected:
         virtual Handle openFile(const std::string &fullName) = 0;
 
-        virtual bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength) = 0;
+        // Reads the whole length or fails. What went wrong is told in error, for the caller to report.
+        // With pStop, storage that may take long gives the read up once another thread sets it.
+        virtual bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength,
+                              std::string &error, const std::atomic<bool> *pStop) = 0;
 
         virtual bool closeFile(Handle hFile) = 0;
 
@@ -176,6 +188,18 @@ namespace Abr
     private:
         // Reads the header of an open index file, checks it and takes what getInfo() reports from it
         bool readHeader(Handle hIndexFile, const std::string &indexPath, Abr::IndexHeader &indexHeader);
+
+        // readFile() with its failure reported
+        bool readOrReport(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength);
+
+        // Decrypts and decompresses a chunk whose checksum was checked, and copies length bytes at offset out of it
+        bool decodeChunk(uint32_t rangeIndex, const char *pStored, void *pDataBuf, uint32_t length, uint32_t offset);
+
+        // Reports a chunk that does not match its checksum
+        bool checkChunk(uint32_t rangeIndex, const void *pStored);
+
+        // Refuses a key that the header already refused, so that it is not tried on every chunk
+        bool checkKeyMatches(uint32_t rangeIndex) const;
 
     protected:
         std::shared_ptr<IBackupManager> m_pManager;

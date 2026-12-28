@@ -72,6 +72,12 @@ namespace ut
         // Reads may come from several threads at once, as ChainDecoder loads chunks.
         SharedCount reads;
 
+        // Reads that were given up because their caller asked for it.
+        SharedCount stoppedReads;
+
+        // The most bytes a read of several chunks takes, as S3 storage has it. With 0 chunks are read one by one.
+        uint32_t maxMergedRead = 0;
+
         // Called before every read with the file's name, the offset and the length, from the thread that reads.
         // Returning false fails the read. A hook guards whatever it shares with the test itself.
         std::function<bool(const std::string &, uint64_t, uint32_t)> beforeRead;
@@ -310,6 +316,11 @@ namespace ut
             return m_pIndexRecords;
         }
 
+        uint32_t maxMergedRead() const override
+        {
+            return m_repo.maxMergedRead;
+        }
+
     protected:
         Handle openFile(const std::string &fullName) override
         {
@@ -328,7 +339,8 @@ namespace ut
             return new MemoryHandle{ fullName, &m_repo };
         }
 
-        bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength) override
+        bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength,
+                      std::string &error, const std::atomic<bool> *pStop) override
         {
             auto *handle = static_cast<MemoryHandle *>(hFile);
             auto *data = m_repo.find(handle->name);
@@ -336,12 +348,18 @@ namespace ut
             m_repo.reads++;
 
             if (m_repo.beforeRead && !m_repo.beforeRead(handle->name, offset, dataLength)) {
-                std::cerr << "Injected read failure for '" << handle->name << "'" << std::endl;
+                error = "Injected read failure for '" + handle->name + "'";
+                return false;
+            }
+
+            if (pStop && *pStop) {
+                error = "the read was given up";
+                m_repo.stoppedReads++;
                 return false;
             }
 
             if (!data || offset + dataLength > data->size()) {
-                std::cerr << "Error: Attempting to read beyond the end of the file!" << std::endl;
+                error = "Error: Attempting to read beyond the end of the file!";
                 return false;
             }
 

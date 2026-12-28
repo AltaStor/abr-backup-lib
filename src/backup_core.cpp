@@ -839,7 +839,7 @@ Abr::RestoreCore::~RestoreCore()
 
 bool Abr::RestoreCore::readHeader(Handle hIndexFile, const std::string &indexPath, Abr::IndexHeader &indexHeader)
 {
-    if (!readFile(hIndexFile, &indexHeader, 0, sizeof(indexHeader))) {
+    if (!readOrReport(hIndexFile, &indexHeader, 0, sizeof(indexHeader))) {
         std::cerr << "Failed to read index header from file " << indexPath << std::endl;
         return false;
     }
@@ -1017,7 +1017,7 @@ bool Abr::RestoreCore::open(const std::string &path, const std::string &name, co
             return false;
         }
 
-        if (!readFile(hIndexFile, m_pIndexRecords, indexHeader.index_offset, indexSize)) {
+        if (!readOrReport(hIndexFile, m_pIndexRecords, indexHeader.index_offset, indexSize)) {
             std::cerr << "Failed to read index records from file " << indexPath << std::endl;
             delete[] m_pIndexRecords;
             m_pIndexRecords = nullptr;
@@ -1151,6 +1151,99 @@ int Abr::RestoreCore::decryptData(const void *input, int inlen, void *output, in
     return (rv == 1) ? finalLen : 0;
 }
 
+bool Abr::RestoreCore::readOrReport(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength)
+{
+    std::string error;
+    if (!readFile(hFile, pDataBuf, offset, dataLength, error, nullptr)) {
+        std::cerr << error << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool Abr::RestoreCore::checkChunk(uint32_t rangeIndex, const void *pStored)
+{
+    if (!checkStored(rangeIndex, pStored)) {
+        std::cerr << "CRC32C mismatch for restored chunk " << rangeIndex << "!" << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool Abr::RestoreCore::checkKeyMatches(uint32_t rangeIndex) const
+{
+    if (m_info.encryption && m_keyCheck == KeyCheck::DOES_NOT_MATCH) {
+        std::cerr << "Failed to decrypt backup chunk " << rangeIndex << ": the key given is not the key of the backup"
+                  << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool Abr::RestoreCore::decodeChunk(uint32_t rangeIndex, const char *pStored, void *pDataBuf, uint32_t length,
+                                   uint32_t offset)
+{
+    const auto &record = m_pIndexRecords[rangeIndex];
+
+    std::unique_ptr<char[]> payloadBuf;
+    const char *payloadPtr = pStored;
+    int bufLen = record.chunk_length;
+
+    if (m_info.encryption) {
+        payloadBuf.reset(new (std::nothrow) char[bufLen]);
+        if (!payloadBuf) {
+            std::cerr << "Memory alloc error!" << std::endl;
+            return false;
+        }
+
+        bufLen = decryptData(pStored, record.chunk_length, payloadBuf.get(), bufLen, record.orig_offset);
+        if (bufLen <= 0) {
+            std::cerr << "Failed to decrypt backup chunk " << rangeIndex << "!" << std::endl;
+            return false;
+        }
+
+        payloadPtr = payloadBuf.get();
+    }
+
+    if (m_info.compression == 0) {
+        // An index that gives a chunk fewer bytes than its range has would have the copy read past the chunk
+        if (static_cast<uint32_t>(bufLen) < record.orig_length) {
+            std::cerr << "Stored size mismatch for restored chunk " << rangeIndex << "!" << std::endl;
+            return false;
+        }
+        memcpy(pDataBuf, payloadPtr + offset, length);
+        return true;
+    }
+
+    // zstd decompression, straight to the caller when it wants the whole range
+    std::unique_ptr<char[]> decompBuf;
+    void *pDecomp = pDataBuf;
+
+    if (length != record.orig_length) {
+        decompBuf.reset(new (std::nothrow) char[record.orig_length]);
+        if (!decompBuf) {
+            std::cerr << "Memory alloc error!" << std::endl;
+            return false;
+        }
+        pDecomp = decompBuf.get();
+    }
+
+    size_t dSize = ZSTD_decompress(pDecomp, record.orig_length, payloadPtr, bufLen);
+    if (ZSTD_isError(dSize)) {
+        std::cerr << "ZSTD decompression error: " << ZSTD_getErrorName(dSize) << std::endl;
+        return false;
+    }
+    if (dSize != record.orig_length) {
+        std::cerr << "Decompressed size mismatch for restored chunk " << rangeIndex << "!" << std::endl;
+        return false;
+    }
+
+    if (decompBuf) {
+        memcpy(pDataBuf, decompBuf.get() + offset, length);
+    }
+    return true;
+}
+
 bool Abr::RestoreCore::loadDataRange(uint32_t rangeIndex, void *pDataBuf, uint32_t length, uint32_t offset)
 {
     if (rangeIndex >= m_numIndexRecords) {
@@ -1164,29 +1257,19 @@ bool Abr::RestoreCore::loadDataRange(uint32_t rangeIndex, void *pDataBuf, uint32
         return false;
     }
 
-    // The header already refused the key, so there is nothing to try on the chunk
-    if (m_info.encryption && m_keyCheck == KeyCheck::DOES_NOT_MATCH) {
-        std::cerr << "Failed to decrypt backup chunk " << rangeIndex << ": the key given is not the key of the backup"
-                  << std::endl;
+    if (!checkKeyMatches(rangeIndex)) {
         return false;
     }
 
     if (m_info.compression == 0 && m_info.encryption == 0 &&
         offset == 0 && length == record.orig_length && record.chunk_length == record.orig_length) {
         // Fast path: uncompressed full-chunk read with CRC
-        
-        if (!readFile(m_hDataFile, pDataBuf, record.chunk_offset, length)) {
+
+        if (!readOrReport(m_hDataFile, pDataBuf, record.chunk_offset, length)) {
             std::cerr << "Failed to read from data file!" << std::endl;
             return false;
         }
-
-        uint32_t computedCrc = crc32c::Crc32c(reinterpret_cast<const uint8_t *>(pDataBuf), length);
-        if (computedCrc != record.chunk_crc32c) {
-            std::cerr << "CRC32C mismatch for restored chunk " << rangeIndex << "!" << std::endl;
-            return false;
-        }
-
-        return true;
+        return checkChunk(rangeIndex, pDataBuf);
     }
 
     // Read stored chunk (compressed or raw) into temporary buffer
@@ -1196,61 +1279,13 @@ bool Abr::RestoreCore::loadDataRange(uint32_t rangeIndex, void *pDataBuf, uint32
         return false;
     }
 
-    if (!readFile(m_hDataFile, storedBuf.get(), record.chunk_offset, record.chunk_length)) {
+    if (!readOrReport(m_hDataFile, storedBuf.get(), record.chunk_offset, record.chunk_length)) {
         std::cerr << "Failed to read from data file!" << std::endl;
         return false;
     }
 
-    uint32_t computedChunkCrc = crc32c::Crc32c(reinterpret_cast<const uint8_t *>(storedBuf.get()), record.chunk_length);
-    if (computedChunkCrc != record.chunk_crc32c) {
-        std::cerr << "CRC32C mismatch for restored chunk " << rangeIndex << "!" << std::endl;
-        return false;
-    }
-
-    std::unique_ptr<char[]> payloadBuf;
-    const char *payloadPtr = storedBuf.get();
-    int bufLen = record.chunk_length;
-
-    if (m_info.encryption) {
-        payloadBuf.reset(new (std::nothrow) char[bufLen]);
-        if (!payloadBuf) {
-            std::cerr << "Memory alloc error!" << std::endl;
-            return false;
-        }
-
-        bufLen = decryptData(storedBuf.get(), record.chunk_length, payloadBuf.get(), bufLen, record.orig_offset);
-        if (bufLen <= 0) {
-            std::cerr << "Failed to decrypt backup chunk " << rangeIndex << "!" << std::endl;
-            return false;
-        }
-
-        payloadPtr = payloadBuf.get();
-    }
-
-    if (m_info.compression == 0) {
-        memcpy(pDataBuf, payloadPtr + offset, length);
-        return true;
-    }
-
-    // zstd decompression
-    std::unique_ptr<char[]> decompBuf(new (std::nothrow) char[record.orig_length]);
-    if (!decompBuf) {
-        std::cerr << "Memory alloc error!" << std::endl;
-        return false;
-    }
-
-    size_t dSize = ZSTD_decompress(decompBuf.get(), record.orig_length, payloadPtr, bufLen);
-    if (ZSTD_isError(dSize)) {
-        std::cerr << "ZSTD decompression error: " << ZSTD_getErrorName(dSize) << std::endl;
-        return false;
-    }
-    if (dSize != record.orig_length) {
-        std::cerr << "Decompressed size mismatch for restored chunk " << rangeIndex << "!" << std::endl;
-        return false;
-    }
-
-    memcpy(pDataBuf, decompBuf.get() + offset, length);
-    return true;
+    return checkChunk(rangeIndex, storedBuf.get())
+        && decodeChunk(rangeIndex, storedBuf.get(), pDataBuf, length, offset);
 }
 
 bool Abr::RestoreCore::checkDataRange(uint32_t rangeIndex, std::vector<char> &tempBuf)
@@ -1268,19 +1303,48 @@ bool Abr::RestoreCore::checkDataRange(uint32_t rangeIndex, std::vector<char> &te
         tempBuf.resize(record.chunk_length);
     }
 
-    if (!readFile(m_hDataFile, tempBuf.data(), record.chunk_offset, record.chunk_length)) {
+    if (!readOrReport(m_hDataFile, tempBuf.data(), record.chunk_offset, record.chunk_length)) {
         std::cerr << "Failed to read from data file!" << std::endl;
         return false;
     }
 
-    uint32_t computedIndexCrc = 0;
-    computedIndexCrc = crc32c::Crc32c(reinterpret_cast<const uint8_t *>(tempBuf.data()), record.chunk_length);
-    if (computedIndexCrc != record.chunk_crc32c) {
-        std::cerr << "CRC32C mismatch for restored chunk " << rangeIndex << "!" << std::endl;
+    return checkChunk(rangeIndex, tempBuf.data());
+}
+
+bool Abr::RestoreCore::getStoredRanges(std::vector<Range> &ranges)
+{
+    ranges.clear();
+    ranges.reserve(m_numIndexRecords);
+    for (uint32_t i = 0; i < m_numIndexRecords; i++) {
+        ranges.emplace_back(m_pIndexRecords[i].chunk_offset, m_pIndexRecords[i].chunk_length);
+    }
+    return true;
+}
+
+bool Abr::RestoreCore::readStored(uint64_t offset, uint32_t length, void *pBuf, std::string &error,
+                                  const std::atomic<bool> &stop)
+{
+    return readFile(m_hDataFile, pBuf, offset, length, error, &stop);
+}
+
+bool Abr::RestoreCore::checkStored(uint32_t rangeIndex, const void *pStored)
+{
+    if (rangeIndex >= m_numIndexRecords) {
         return false;
     }
-    
-    return true;
+    const auto &record = m_pIndexRecords[rangeIndex];
+    return crc32c::Crc32c(static_cast<const uint8_t *>(pStored), record.chunk_length) == record.chunk_crc32c;
+}
+
+bool Abr::RestoreCore::decodeStored(uint32_t rangeIndex, const void *pStored, void *pDataBuf)
+{
+    if (rangeIndex >= m_numIndexRecords) {
+        std::cerr << "Invalid range index " << rangeIndex << "!\n";
+        return false;
+    }
+    return checkKeyMatches(rangeIndex) && checkChunk(rangeIndex, pStored)
+        && decodeChunk(rangeIndex, static_cast<const char *>(pStored), pDataBuf,
+                       m_pIndexRecords[rangeIndex].orig_length, 0);
 }
 
 bool Abr::RestoreCore::remove()

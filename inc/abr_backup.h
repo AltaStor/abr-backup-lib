@@ -6,6 +6,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <atomic>
 #include <vector>
 #include <string>
 #include <memory>
@@ -97,8 +98,8 @@ namespace Abr
     };
 
     //
-    // loadDataRange and checkDataRange may be called from several threads at once: the storage backends read at
-    // an offset of their own. The other calls are made by one thread at a time.
+    // loadDataRange, checkDataRange and the calls for merged reads may be called from several threads at once:
+    // the storage backends read at an offset of their own. The other calls are made by one thread at a time.
     //
     class IRestore
     {
@@ -110,6 +111,29 @@ namespace Abr
         virtual bool loadDataRange(uint32_t rangeIndex, void *pDataBuf, uint32_t length, uint32_t offset) = 0;
 
         virtual bool checkDataRange(uint32_t rangeIndex, std::vector<char> &tempBuf) = 0;
+
+        // Merged reads: a caller that wants several chunks reads the part of the data file that holds them at once, and
+        // then decodes or checks each one from there.
+
+        // The most bytes to read at once. 0 for storage that gains nothing by it, which is read chunk by chunk.
+        virtual uint32_t maxMergedRead() const { return 0; }
+
+        // Where each data range is stored in the data file, by range index
+        virtual bool getStoredRanges(std::vector<Range> &) { return false; }
+
+        // Reads length bytes at offset from the data file. A failure is told in error and not reported, as the caller
+        // has another way to the chunks. The read is given up when another thread sets stop.
+        virtual bool readStored(uint64_t /*offset*/, uint32_t /*length*/, void * /*pBuf*/, std::string & /*error*/,
+                                const std::atomic<bool> & /*stop*/)
+        {
+            return false;
+        }
+
+        // Checks the stored chunk of a data range, and decodes it to the whole range
+        virtual bool decodeStored(uint32_t, const void *, void *) { return false; }
+
+        // Whether the stored chunk of a data range matches its checksum, without a report
+        virtual bool checkStored(uint32_t, const void *) { return false; }
 
         // Whether the key given on opening is the key of the backup.
         // A backup opened with a key that does not match stays open for everything but its data.

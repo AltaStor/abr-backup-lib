@@ -92,7 +92,8 @@ namespace Abr
     protected:   
         Handle openFile(const std::string &fullName) override;
 
-        bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength) override;
+        bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength,
+                      std::string &error, const std::atomic<bool> *pStop) override;
 
         bool closeFile(Handle hFile) override;
 
@@ -958,11 +959,18 @@ Handle Abr::FileRestore::openFile(const std::string &fullName)
     return pFile;
 }
 
-bool Abr::FileRestore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength)
+bool Abr::FileRestore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength,
+                                std::string &error, const std::atomic<bool> *)
 {
     auto *pFile = static_cast<RestoreFile*>(hFile);
     auto *pOut = static_cast<char*>(pDataBuf);
     uint32_t done = 0;
+
+    const auto fail = [&](const std::string &reason) {
+        error = "Error: reading " + std::to_string(dataLength) + " bytes at " + std::to_string(offset) + " of '"
+            + pFile->path + "' failed, after " + std::to_string(done) + " bytes: " + reason;
+        return false;
+    };
 
     while (done < dataLength) {
         const uint64_t at = offset + done;
@@ -975,11 +983,9 @@ bool Abr::FileRestore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, u
 
         DWORD read = 0;
         if (!ReadFile(pFile->handle, pOut + done, dataLength - done, &read, &overlapped)) {
-            const DWORD error = GetLastError();
-            if (error != ERROR_HANDLE_EOF) {
-                std::cerr << "Error: reading " << dataLength << " bytes at " << offset << " of '" << pFile->path
-                          << "' failed, after " << done << " bytes: " << lastErrorText(error) << std::endl;
-                return false;
+            const DWORD code = GetLastError();
+            if (code != ERROR_HANDLE_EOF) {
+                return fail(lastErrorText(code));
             }
         }
         count = read;
@@ -989,17 +995,13 @@ bool Abr::FileRestore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, u
             if (errno == EINTR) {
                 continue;
             }
-            std::cerr << "Error: reading " << dataLength << " bytes at " << offset << " of '" << pFile->path
-                      << "' failed, after " << done << " bytes: " << errnoText(errno) << std::endl;
-            return false;
+            return fail(errnoText(errno));
         }
         count = static_cast<uint32_t>(read);
 #endif
 
         if (count == 0) {
-            std::cerr << "Error: reading " << dataLength << " bytes at " << offset << " of '" << pFile->path
-                      << "' failed, after " << done << " bytes: the file ends there" << std::endl;
-            return false;
+            return fail("the file ends there");
         }
         done += count;
     }

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -47,18 +48,25 @@ namespace Abr
         uint32_t threads = 4;
 
         // The most chunks fetched ahead of the caller at a time.
+        // In ReadAhead mode, storage that takes several chunks with one request gets more of them ahead when they are
+        // small, as many as take the memory of this many of the largest.
         uint32_t readAhead = 8;
 
         // Bounds of the block cache, the first one reached counts.
         // ReadAhead mode keeps only the chunks it fetched ahead and the ones being read.
         uint64_t cacheBytes = 256ull * 1024 * 1024;
         uint32_t cacheChunks = 64;
+
+        // Asked now and then while a read waits for a chunk that is being fetched. True cancels the reads.
+        std::function<bool()> stopRequested;
     };
 
     struct ChainReadStats {
         uint64_t reads = 0;          // read() calls
         uint64_t chunkLoads = 0;     // chunks fetched and decoded, ahead or on demand
         uint64_t bytesDecoded = 0;   // their decoded size
+        uint64_t storageReads = 0;   // reads of the data files, each of one chunk or of several neighbours
+        uint64_t bytesRead = 0;      // their size
         uint64_t hits = 0;           // chunk lookups served by a chunk already decoded
         uint64_t waits = 0;          // lookups that waited for a chunk being fetched ahead
         uint64_t prefetched = 0;     // chunks fetched ahead
@@ -72,6 +80,8 @@ namespace Abr
     // Every stored chunk is read, checked and decoded whole, however little of it a read wants, and on S3 it costs
     // a request with the endpoint's latency. The decoder keeps decoded chunks for the reads that follow and fetches
     // the next ones on its threads, so requests overlap and Zstd and AES run on several cores.
+    // Chunks that follow each other in the plan and lie side by side in a data file on S3 are fetched ahead with one
+    // request. When it fails, each of them is loaded on its own once the caller comes to it.
     //
     // One caller reads at a time, as with IRestore; cancel() may come from another thread.
     // The threads start with the first read, so that a process may open a chain and then fork, as nbdkit does.

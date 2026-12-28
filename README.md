@@ -71,6 +71,18 @@ The public interface lives in [inc/abr_backup.h](inc/abr_backup.h):
 `loadDataRange` and `checkDataRange` may be called from several threads at
 once on one `IRestore`: both storage backends read at an offset of their own.
 
+Chunks that lie next to each other in the data file can be read with one
+request. `maxMergedRead()` tells how long such a read may be: 4 MiB on S3,
+where every request costs a round trip, and 0 for files, which gain nothing by
+it. `getStoredRanges`, `readStored`, `decodeStored` and `checkStored` are the
+steps of such a read, and each chunk keeps its own check. The two readers below
+use them where the storage gains by it.
+
+`Abr::checkDataRanges(backup, threads, stopRequested, onRange)` in
+[inc/abr_check.h](inc/abr_check.h) checks every chunk of a backup on several
+threads and reports each in order. A chunk that does not pass within a merged
+read is read once more alone, so damage is reported for that chunk only.
+
 A chain of backups, a full one and the incrementals taken on top of it, is
 read as one disk through [inc/abr_chain.h](inc/abr_chain.h):
 
@@ -85,6 +97,10 @@ read as one disk through [inc/abr_chain.h](inc/abr_chain.h):
   - `BlockCache`, for random access such as file-level restore: decoded
     chunks are kept by least recent use, bounded in bytes and in chunks, and
     fetched ahead only while reads follow each other.
+
+  Neighbouring chunks are fetched with one read on S3, within the same bounds.
+  When such a read fails, each of its chunks is read again on its own.
+  `stopRequested` ends the reads that are under way.
 
 `BackupInfo` describes the image being backed up (sector size, physical
 sector size, sector count, chunk alignment/size bounds, compression level,
@@ -177,7 +193,10 @@ GoogleTest-based tests that exercise the library's internals directly
   dispatch and error handling.
 - `test_chain_decoder.cpp` — the chain plan, and `ChainDecoder` in both
   modes: the merged image, chunks fetched ahead and dropped, the cache's
-  eviction, failed and cancelled loads while chunks are in flight.
+  eviction, neighbouring chunks fetched with one read, failed and cancelled
+  loads while chunks are in flight.
+- `test_backup_check.cpp` — `checkDataRanges`: merged reads, damage reported
+  for the damaged chunk alone, and a request to stop.
 
 Run them with:
 

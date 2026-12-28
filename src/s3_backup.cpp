@@ -48,6 +48,10 @@ namespace
     // How long a request may go without data before it is tried again.
     constexpr long kS3RequestTimeoutMs = 30000;
 
+    // The most bytes of neighbouring chunks read with one request. Each reading thread holds as much in memory, and
+    // has to get it again when a request fails.
+    constexpr uint32_t kS3MergedReadSize = 4 * 1024 * 1024;
+
     //
     // Takes the answer to a read into the buffer of the caller, without a copy in between.
     //
@@ -219,10 +223,17 @@ namespace Abr
             }
         }
 
+        // Every request costs the latency of the endpoint, which a chunk of some 50 KiB is not worth
+        uint32_t maxMergedRead() const override
+        {
+            return kS3MergedReadSize;
+        }
+
     protected:   
         Handle openFile(const std::string &fullName) override;
 
-        bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength) override;
+        bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength,
+                      std::string &error, const std::atomic<bool> *pStop) override;
 
         bool closeFile(Handle hFile) override;
 
@@ -1587,7 +1598,8 @@ Handle Abr::S3Restore::openFile(const std::string &fullName)
     return pFile;
 }
 
-bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength)
+bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength,
+                              std::string &error, const std::atomic<bool> *pStop)
 {
     // Nothing to read: a zero-length ranged GET would build an invalid
     // "bytes=offset-(offset-1)" request that some S3 servers answer with the
@@ -1611,17 +1623,23 @@ bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uin
         return Aws::New<ReadStream>("ReadStream", pDataBuf, dataLength);
     });
 
+    // The SDK asks this while data arrives and while it waits, and does not try a request again that ended by it.
+    if (pStop) {
+        request.SetContinueRequestHandler([pStop](const Aws::Http::HttpRequest *) { return !*pStop; });
+    }
+
     auto outcome = pClient->GetObject(request);
 
     if (!outcome.IsSuccess()) {
-        std::cerr << "Error Getting object: " << outcome.GetError().GetMessage() << std::endl;
+        error = "Error Getting object: " + outcome.GetError().GetMessage();
         return false;
     }
 
     const auto received = static_cast<std::streamoff>(outcome.GetResult().GetBody().tellp());
     if (received != static_cast<std::streamoff>(dataLength)) {
-        std::cerr << "Error Getting object: the storage sent " << received << " bytes of '" << pFile->m_filename
-                  << "' at offset " << offset << " in place of " << dataLength << std::endl;
+        error = "Error Getting object: the storage sent " + std::to_string(received) + " bytes of '"
+            + pFile->m_filename + "' at offset " + std::to_string(offset) + " in place of "
+            + std::to_string(dataLength);
         return false;
     }
 

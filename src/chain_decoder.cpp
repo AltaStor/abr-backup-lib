@@ -7,11 +7,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <list>
 #include <map>
 #include <mutex>
@@ -19,6 +21,8 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+
+#include "merged_read.h"
 
 namespace
 {
@@ -134,6 +138,9 @@ bool Abr::buildChainPlan(const std::vector<std::shared_ptr<IRestore>>& backups, 
 // a thread, being loaded by a thread or by the caller, or ready. A ready chunk the caller has not read yet sits
 // in the ahead list; once read it moves to the LRU list, from which it is evicted.
 //
+// Chunks are fetched ahead in batches, each read from the storage at once. Which neighbours can share a read is
+// worked out at open; storage that does not merge reads has batches of one chunk.
+//
 // What changes after open is guarded by the mutex; loads run without it.
 //
 struct Abr::ChainDecoder::State
@@ -143,6 +150,16 @@ struct Abr::ChainDecoder::State
         uint32_t range;
         uint32_t length;    // decoded size
         uint32_t lastPiece; // the last piece of the plan that reads from it
+        Range stored;       // where it lies in the data file
+        uint64_t before;    // decoded size of the chunks numbered before it
+        uint32_t batchEnd;  // the chunk after the last one that can share a read with it
+    };
+
+    // Chunks to fetch ahead with one read, from first up to end.
+    struct Batch {
+        uint32_t first;
+        uint32_t end;
+        uint32_t readBytes; // counted for the stored data, which a read of several chunks holds until they are decoded
     };
 
     enum class Status { Queued, Loading, Ready };
@@ -164,12 +181,14 @@ struct Abr::ChainDecoder::State
     std::vector<ChainPiece> plan;
     std::vector<uint32_t> chunkOfPiece;
     std::vector<Chunk> chunks;
+    std::vector<uint32_t> mergeLimits; // by backup, the most bytes one read of its neighbouring chunks takes, or 0
     uint64_t total = 0;
     uint64_t size = 0;
     uint32_t maxChunk = 0;
     uint64_t budgetBytes = 0;
     uint32_t budgetChunks = 0;
     uint32_t depth = 0; // chunks to fetch ahead, none without threads
+    bool byBytes = false; // the budget alone bounds what is fetched ahead, not the number of chunks
 
     // Where the last read ended, how many reads in a row started near it, and the furthest chunk the run has
     // reached. The window ahead counts from there, so that a chunk split by a newer one, read again, does not queue
@@ -189,18 +208,59 @@ struct Abr::ChainDecoder::State
     std::unordered_map<uint32_t, Entry> entries;
     std::list<uint32_t> lru;    // chunks read at least once, the most recent first
     std::list<uint32_t> ahead;  // chunks fetched ahead and not read yet, the oldest first
-    std::deque<uint32_t> queue; // chunks to fetch ahead, in order; entries no longer queued are skipped
-    uint64_t heldBytes = 0;     // of every entry, whatever its state
+    std::deque<Batch> queue;    // batches to fetch ahead, in order; entries no longer queued are skipped
+    uint64_t heldBytes = 0;     // of every entry, whatever its state, and of the reads of several chunks
     uint32_t heldChunks = 0;
     int64_t current = -1;       // the chunk being read, never evicted, since the next read may want more of it
     int64_t scheduledFrom = -1; // the chunk the window ahead was last counted from, and its width
     uint32_t scheduledWindow = 0;
+    uint32_t scheduledEnd = 0;  // the chunk after the last one queued since then, for a budget by bytes
     bool stopping = false;
     std::atomic<bool> cancelled{false};
+    std::atomic<bool> giveUp{false}; // cancelled or stopping, for the reads that are under way
     ChainReadStats stats;
 
     std::vector<std::thread> threads;
     bool started = false;
+
+    // Works out which neighbours are fetched with one read, where the storage gains by it.
+    // A batch is small enough that the threads have one each and that several fit the budget.
+    void planBatches()
+    {
+        const uint32_t limit = *std::max_element(mergeLimits.begin(), mergeLimits.end());
+        if (!limit) {
+            return;
+        }
+
+        const uint32_t block = std::max(maxChunk, limit);
+        uint64_t batchBytes = uint64_t(depth) * block / std::max<uint32_t>(options.threads, 2);
+        uint32_t batchChunks = std::numeric_limits<uint32_t>::max();
+
+        if (options.mode == ChainReadMode::ReadAhead) {
+            // The memory bounds what is ahead, so that small chunks fill the threads' reads as well as large ones do.
+            byBytes = true;
+            budgetBytes = uint64_t(budgetChunks) * block;
+            budgetChunks = std::numeric_limits<uint32_t>::max();
+        } else {
+            batchBytes = std::min(batchBytes, budgetBytes / 4);
+            batchChunks = std::max<uint32_t>(std::min(depth / 2, budgetChunks / 4), 1);
+        }
+
+        for (uint32_t first = 0; first < chunks.size();) {
+            const Chunk& head = chunks[first];
+            MergedRead read(head.stored);
+
+            uint32_t end = first + 1;
+            while (end < chunks.size() && end - first < batchChunks && chunks[end].backup == head.backup
+                   && chunks[end].before + chunks[end].length - head.before <= batchBytes
+                   && read.add(chunks[end].stored, mergeLimits[head.backup])) {
+                ++end;
+            }
+            for (; first < end; ++first) {
+                chunks[first].batchEnd = end;
+            }
+        }
+    }
 
     // Starts the threads, on the first read rather than at open: threads do not survive a fork.
     bool start()
@@ -217,9 +277,9 @@ struct Abr::ChainDecoder::State
         return true;
     }
 
-    bool fits(uint32_t length) const
+    bool fits(uint64_t bytes, uint32_t count = 1) const
     {
-        return heldBytes + length <= budgetBytes && heldChunks + 1 <= budgetChunks;
+        return heldBytes + bytes <= budgetBytes && uint64_t(heldChunks) + count <= budgetChunks;
     }
 
     Entry& add(uint32_t k, Status status)
@@ -267,13 +327,13 @@ struct Abr::ChainDecoder::State
         }
     }
 
-    // Evicts read chunks, the least recently used first, until one of the given length fits, keeping the chunk
+    // Evicts read chunks, the least recently used first, until the given bytes and chunks fit, keeping the chunk
     // read last and the one given. With passedOnly, as in ReadAhead mode, only chunks whose last piece lies behind
     // the given piece go: a chunk split by a newer backup's chunk is read again further on.
-    bool evict(uint32_t length, int64_t keep, bool passedOnly, uint64_t piece)
+    bool evict(uint64_t bytes, uint32_t count, int64_t keep, bool passedOnly, uint64_t piece)
     {
         auto it = lru.end();
-        while (!fits(length) && it != lru.begin()) {
+        while (!fits(bytes, count) && it != lru.begin()) {
             --it;
             const int64_t k = *it;
             if (k == current || k == keep || (passedOnly && chunks[k].lastPiece >= piece)) {
@@ -282,7 +342,24 @@ struct Abr::ChainDecoder::State
             it = std::next(it);
             erase(static_cast<uint32_t>(k));
         }
-        return fits(length);
+
+        // What was fetched ahead and then jumped over, which would hold its room for good
+        while (passedOnly && !fits(bytes, count) && !ahead.empty() && chunks[ahead.front()].lastPiece < piece) {
+            erase(ahead.front());
+        }
+        return fits(bytes, count);
+    }
+
+    // Drops the chunks of a batch that no thread and no caller has taken yet, and what was counted for its read.
+    void drop(const Batch& batch)
+    {
+        for (uint32_t k = batch.first; k < batch.end; ++k) {
+            auto entry = entries.find(k);
+            if (entry != entries.end() && entry->second.status == Status::Queued) {
+                erase(k);
+            }
+        }
+        heldBytes -= batch.readBytes;
     }
 
     // Room for a chunk the caller needs now. What was fetched ahead and not read goes after the read chunks, the
@@ -290,30 +367,27 @@ struct Abr::ChainDecoder::State
     // nothing more can go: the budget is exceeded by it rather than the read refused.
     void makeRoom(uint32_t length)
     {
-        evict(length, -1, false, 0);
+        evict(length, 1, -1, false, 0);
 
         while (!fits(length) && !ahead.empty()) {
             erase(ahead.front());
         }
 
-        for (auto it = queue.rbegin(); !fits(length) && it != queue.rend(); ++it) {
-            auto entry = entries.find(*it);
-            if (entry != entries.end() && entry->second.status == Status::Queued) {
-                erase(*it);
-            }
+        while (!fits(length) && !queue.empty()) {
+            scheduledEnd = std::min(scheduledEnd, queue.back().first);
+            drop(queue.back());
+            queue.pop_back();
         }
     }
 
     void dropQueued()
     {
-        for (uint32_t k : queue) {
-            auto entry = entries.find(k);
-            if (entry != entries.end() && entry->second.status == Status::Queued) {
-                erase(k);
-            }
+        for (const Batch& batch : queue) {
+            drop(batch);
         }
         queue.clear();
         scheduledFrom = -1;
+        scheduledEnd = 0;
     }
 
     // A read away from the run: what was queued for it goes, and what was fetched ahead for it is the first to be
@@ -330,6 +404,8 @@ struct Abr::ChainDecoder::State
 
     // Queues the chunks that follow k in the plan for the threads, as many as the window and the budget take.
     // Chunk k and the caller's current chunk stay.
+    // A batch waits until there is room for all of it. Otherwise each step of the caller would make room for one more
+    // chunk, and each chunk would be a read of its own.
     void schedule(uint32_t k, uint32_t window, uint64_t piece)
     {
         if (!window || (scheduledFrom == static_cast<int64_t>(k) && scheduledWindow >= window)) {
@@ -338,28 +414,73 @@ struct Abr::ChainDecoder::State
         scheduledFrom = k;
         scheduledWindow = window;
 
-        const uint64_t last = std::min<uint64_t>(chunks.size() - 1, uint64_t(k) + window);
-        bool queued = false;
+        const bool readAhead = (options.mode == ChainReadMode::ReadAhead);
+        const uint32_t count = static_cast<uint32_t>(chunks.size());
+        const uint32_t windowEnd =
+            byBytes ? count : static_cast<uint32_t>(std::min<uint64_t>(count, uint64_t(k) + 1 + window));
 
-        for (uint64_t next = uint64_t(k) + 1; next <= last; ++next) {
-            const uint32_t n = static_cast<uint32_t>(next);
-            if (entries.count(n)) {
+        // The caller loads the chunk it came to itself when nothing fetched it, and that one has to fit too.
+        const uint64_t reserved = (readAhead && current >= 0 && !entries.count(static_cast<uint32_t>(current)))
+            ? chunks[static_cast<uint32_t>(current)].length : 0;
+
+        bool queued = false;
+        uint32_t next = byBytes ? std::max(k + 1, scheduledEnd) : k + 1;
+
+        while (next < windowEnd) {
+            if (entries.count(next)) {
+                ++next;
                 continue;
             }
 
-            const uint32_t length = chunks[n].length;
-            if (!fits(length) && !evict(length, k, options.mode == ChainReadMode::ReadAhead, piece)) {
+            Batch batch = {next, chunks[next].batchEnd, 0};
+            if (batch.end > windowEnd) {
+                if (uint64_t(next - k - 1) * 2 >= window) {
+                    break;
+                }
+                batch.end = windowEnd;
+            }
+
+            const uint64_t bytes = measure(batch);
+            if (!fits(bytes + reserved, batch.end - batch.first)
+                && !evict(bytes + reserved, batch.end - batch.first, k, readAhead, piece)) {
                 break;
             }
 
-            add(n, Status::Queued);
-            queue.push_back(n);
+            // It ends before a chunk that is there already.
+            for (uint32_t n = batch.first + 1; n < batch.end; ++n) {
+                if (entries.count(n)) {
+                    batch.end = n;
+                    measure(batch);
+                }
+            }
+
+            for (uint32_t n = batch.first; n < batch.end; ++n) {
+                add(n, Status::Queued);
+            }
+            heldBytes += batch.readBytes;
+            queue.push_back(batch);
             queued = true;
+            next = batch.end;
         }
+        scheduledEnd = next;
 
         if (queued) {
             work.notify_all();
         }
+    }
+
+    // The memory a batch takes until its chunks are decoded, and the part of it that its read takes.
+    // A chunk read alone counts with its decoded size only, wherever it is loaded.
+    uint64_t measure(Batch& batch) const
+    {
+        const Chunk& first = chunks[batch.first];
+        const Chunk& last = chunks[batch.end - 1];
+
+        batch.readBytes = 0;
+        if (batch.end - batch.first > 1) {
+            batch.readBytes = static_cast<uint32_t>(last.stored.offset + last.stored.length - first.stored.offset);
+        }
+        return last.before + last.length - first.before + batch.readBytes;
     }
 
     // Reads and decodes one chunk, without the lock. A thread fetching ahead leaves the report to backuplib's own
@@ -386,6 +507,58 @@ struct Abr::ChainDecoder::State
         return data;
     }
 
+    // Reads several chunks at once, without the lock. Gives nothing when that fails.
+    std::unique_ptr<char[]> loadStored(const std::vector<uint32_t>& taken, const Range& stored)
+    {
+        const Chunk& first = chunks[taken.front()];
+        std::unique_ptr<char[]> data(new (std::nothrow) char[stored.length]);
+        std::string error = "Error: no memory for a read of " + std::to_string(stored.length) + " bytes";
+
+        if (data && backups[first.backup]->readStored(stored.offset, stored.length, data.get(), error,
+                                                        giveUp)) {
+            return data;
+        }
+        if (giveUp) {
+            return nullptr;
+        }
+        std::cerr << error + "\nError: failed to read data ranges " + std::to_string(first.range) + " to "
+                         + std::to_string(chunks[taken.back()].range) + " of backup '"
+                         + backupName(names, first.backup) + "' at once, each is read again when it is needed\n";
+        return nullptr;
+    }
+
+    // Decodes a chunk from what loadStored() read, without the lock.
+    std::shared_ptr<const std::vector<uint8_t>> decode(uint32_t k, const char* pStored)
+    {
+        try {
+            auto data = std::make_shared<std::vector<uint8_t>>(chunks[k].length);
+            if (backups[chunks[k].backup]->decodeStored(chunks[k].range, pStored, data->data())) {
+                return data;
+            }
+        } catch (const std::bad_alloc&) {
+        }
+        return nullptr;
+    }
+
+    // Puts a chunk loaded ahead where the caller finds it. One that failed goes, so that the caller loads it itself.
+    void settle(uint32_t k, std::shared_ptr<const std::vector<uint8_t>> data)
+    {
+        // A loading entry is removed by its loader alone, so it is still there.
+        if (!data || stopping) {
+            erase(k);
+        } else {
+            Entry& entry = entries.find(k)->second;
+            entry.status = Status::Ready;
+            entry.data = std::move(data);
+            entry.unread = true;
+            place(k, entry, List::Ahead, false);
+            ++stats.chunkLoads;
+            ++stats.prefetched;
+            stats.bytesDecoded += chunks[k].length;
+        }
+        loaded.notify_all();
+    }
+
     void worker()
     {
         std::unique_lock<std::mutex> lock(mutex);
@@ -396,35 +569,70 @@ struct Abr::ChainDecoder::State
                 return;
             }
 
-            const uint32_t k = queue.front();
+            const Batch batch = queue.front();
             queue.pop_front();
 
-            // The caller may have taken the chunk over, or dropped it, since it was queued.
-            auto it = entries.find(k);
-            if (it == entries.end() || it->second.status != Status::Queued) {
-                continue;
+            // The caller may have taken chunks over, or dropped them, since they were queued.
+            std::vector<uint32_t> taken;
+            for (uint32_t k = batch.first; k < batch.end; ++k) {
+                auto it = entries.find(k);
+                if (it != entries.end() && it->second.status == Status::Queued) {
+                    it->second.status = Status::Loading;
+                    taken.push_back(k);
+                }
             }
-            it->second.status = Status::Loading;
 
-            lock.unlock();
-            auto data = load(k, false);
-            lock.lock();
+            if (taken.size() == 1) {
+                const uint32_t k = taken.front();
+                countRead(chunks[k].stored.length);
 
-            // A loading entry is removed by its loader alone, so it is still there.
-            it = entries.find(k);
-            if (!data || stopping) {
-                erase(k);
-            } else {
-                it->second.status = Status::Ready;
-                it->second.data = std::move(data);
-                it->second.unread = true;
-                place(k, it->second, List::Ahead, false);
-                ++stats.chunkLoads;
-                ++stats.prefetched;
-                stats.bytesDecoded += chunks[k].length;
+                lock.unlock();
+                auto data = load(k, false);
+                lock.lock();
+
+                settle(k, std::move(data));
+            } else if (!taken.empty()) {
+                Range stored = chunks[taken.front()].stored;
+                const Range& last = chunks[taken.back()].stored;
+                stored.length = static_cast<uint32_t>(last.offset + last.length - stored.offset);
+                countRead(stored.length);
+
+                lock.unlock();
+                const auto data = loadStored(taken, stored);
+
+                // Each chunk is there for the caller as soon as it is decoded.
+                for (uint32_t k : taken) {
+                    std::shared_ptr<const std::vector<uint8_t>> decoded;
+                    if (data && !giveUp) {
+                        decoded = decode(k, data.get() + (chunks[k].stored.offset - stored.offset));
+                    }
+                    lock.lock();
+                    settle(k, std::move(decoded));
+                    lock.unlock();
+                }
+                lock.lock();
             }
-            loaded.notify_all();
+            heldBytes -= batch.readBytes;
         }
+    }
+
+    // A fetch of several chunks may take long, so the caller looks for a request to stop meanwhile.
+    void waitForLoad(std::unique_lock<std::mutex>& lock)
+    {
+        if (!options.stopRequested) {
+            loaded.wait(lock);
+        } else if (loaded.wait_for(lock, std::chrono::milliseconds(200)) == std::cv_status::timeout
+                   && options.stopRequested()) {
+            cancelled = true;
+            giveUp = true;
+            dropQueued();
+        }
+    }
+
+    void countRead(uint32_t bytes)
+    {
+        ++stats.storageReads;
+        stats.bytesRead += bytes;
     }
 
     // The decoded chunk k, from memory, from a thread that is fetching it, or loaded here. With sequential, the read
@@ -450,6 +658,7 @@ struct Abr::ChainDecoder::State
                     // Still in the queue: a thread that comes to it skips it.
                     it->second.status = Status::Loading;
                 }
+                countRead(chunks[k].stored.length);
 
                 lock.unlock();
                 auto data = load(k, true);
@@ -478,7 +687,7 @@ struct Abr::ChainDecoder::State
                     ++stats.waits;
                     waited = true;
                 }
-                loaded.wait(lock);
+                waitForLoad(lock);
                 continue;
             }
 
@@ -499,6 +708,7 @@ struct Abr::ChainDecoder::State
         {
             std::lock_guard<std::mutex> lock(mutex);
             stopping = true;
+            giveUp = true;
             dropQueued();
         }
         work.notify_all();
@@ -539,10 +749,17 @@ bool Abr::ChainDecoder::open(const std::vector<std::shared_ptr<IRestore>>& backu
 
     // The plan names data ranges by index; their lengths say how much one decode yields.
     std::vector<std::vector<Range>> ranges(backups.size());
+    std::vector<std::vector<Range>> stored(backups.size());
     for (size_t i = 0; i < backups.size(); ++i) {
         if (!backups[i]->getDataRanges(ranges[i])) {
             std::cerr << "Error: failed to read the data ranges of backup '" << backupName(names, i) << "'\n";
             return false;
+        }
+        if (backups[i]->getStoredRanges(stored[i])) {
+            state->mergeLimits.push_back(backups[i]->maxMergedRead());
+        } else {
+            stored[i].assign(ranges[i].size(), Range(0, 0));
+            state->mergeLimits.push_back(0);
         }
     }
 
@@ -560,7 +777,10 @@ bool Abr::ChainDecoder::open(const std::vector<std::shared_ptr<IRestore>>& backu
         auto [it, inserted] = numbers.emplace(key, static_cast<uint32_t>(state->chunks.size()));
         if (inserted) {
             const uint32_t length = ranges[piece.backup][piece.range].length;
-            state->chunks.push_back({piece.backup, piece.range, length, 0});
+            const uint32_t number = static_cast<uint32_t>(state->chunks.size());
+            const uint64_t before = number ? state->chunks.back().before + state->chunks.back().length : 0;
+            state->chunks.push_back(
+                {piece.backup, piece.range, length, 0, stored[piece.backup][piece.range], before, number + 1});
             state->maxChunk = std::max(state->maxChunk, length);
         }
 
@@ -577,6 +797,9 @@ bool Abr::ChainDecoder::open(const std::vector<std::shared_ptr<IRestore>>& backu
     } else {
         state->budgetChunks = std::max<uint32_t>(options.cacheChunks, 1);
         state->budgetBytes = options.cacheBytes;
+    }
+    if (state->depth) {
+        state->planBatches();
     }
 
     state->opened = true;
@@ -733,6 +956,7 @@ void Abr::ChainDecoder::cancel()
     }
 
     m_state->cancelled = true;
+    m_state->giveUp = true;
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
         m_state->dropQueued();

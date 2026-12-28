@@ -529,6 +529,305 @@ namespace
     }
 
     //
+    // Storage that takes several chunks with one request
+    //
+
+    class MergedReadDecoderTest : public ChainDecoderTest
+    {
+    protected:
+        MergedReadDecoderTest()
+        {
+            repo.maxMergedRead = 4 * 1024 * 1024;
+        }
+
+        // Records every read as "file@offset+length".
+        void recordReads()
+        {
+            repo.beforeRead = [this](const std::string &name, uint64_t offset, uint32_t length) {
+                std::lock_guard<std::mutex> lock(m_loadsMutex);
+                m_loads.push_back(name + "@" + std::to_string(offset) + "+" + std::to_string(length));
+                return true;
+            };
+        }
+
+        // The read that takes the given chunks of the full backup, by their number in the index.
+        std::string readOf(size_t first, size_t last)
+        {
+            const auto records = readRecords("full");
+            const uint64_t begin = records[first].chunk_offset;
+            const uint64_t end = records[last].chunk_offset + records[last].chunk_length;
+            return dataFile("full") + "@" + std::to_string(begin) + "+" + std::to_string(end - begin);
+        }
+
+        // Reads the first chunk and waits until everything that follows it is there.
+        void readTheFirstAndWaitForTheRest(Abr::ChainDecoder &decoder, uint64_t chunks)
+        {
+            std::vector<char> buf(0x1000);
+            ASSERT_TRUE(decoder.read(0, 0x1000, buf.data()));
+            ASSERT_TRUE(waitFor([&] { return decoder.stats().prefetched == chunks; }));
+        }
+    };
+
+    TEST_F(MergedReadDecoderTest, NeighboursAreFetchedWithOneRead)
+    {
+        writeChain();
+        recordReads();
+
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, readAhead(2, 2)));
+        readTheFirstAndWaitForTheRest(decoder, 7);
+
+        // The caller loads the first chunk. The incremental's chunk parts the full backup's reads, the hole does not.
+        EXPECT_EQ(decoder.stats().storageReads, 4u);
+        EXPECT_EQ(loadsOf(readOf(0, 0)), 1);
+        EXPECT_EQ(loadsOf(readOf(1, 2)), 1);
+        EXPECT_EQ(loadsOf(readOf(3, 6)), 1);
+
+        EXPECT_EQ(readAll(decoder, 0x800), m_image);
+        const auto stats = decoder.stats();
+        EXPECT_EQ(stats.chunkLoads, 8u);
+        EXPECT_EQ(stats.storageReads, 4u);
+        EXPECT_EQ(stats.bytesRead, 7 * kChunk + kIncLength);
+        EXPECT_EQ(stats.prefetchUnused, 0u);
+    }
+
+    TEST_F(MergedReadDecoderTest, EveryKindOfChainReadsTheSame)
+    {
+        for (const bool encrypted : {false, true}) {
+            for (const uint8_t compression : {0, 3}) {
+                SCOPED_TRACE(testing::Message() << "encrypted " << encrypted << ", compression " << int(compression));
+                m_key = encrypted ? "chain-key" : "";
+                m_compression = compression;
+                repo.files.clear();
+                writeChain();
+                // Opened once, as deriving the key of an encrypted backup takes long.
+                const auto backups = openChain();
+
+                for (const auto &options : {readAhead(4, 8), readAhead(1, 1), readAhead(8, 2), readAhead(0),
+                                            blockCache(4, 64, 8), blockCache(4, 3, 8)}) {
+                    for (const uint32_t step : {0x800u, 0x3000u, 0x10000u}) {
+                        Abr::ChainDecoder decoder;
+                        ASSERT_TRUE(decoder.open(backups, {"full", "inc"}, options));
+                        EXPECT_EQ(readAll(decoder, step), m_image);
+                    }
+                }
+            }
+        }
+    }
+
+    TEST_F(MergedReadDecoderTest, AReadIsNotLongerThanTheStorageTakes)
+    {
+        writeChain();
+        repo.maxMergedRead = 2 * kChunk;
+        std::atomic<uint32_t> longest{0};
+        repo.beforeRead = [&](const std::string &, uint64_t, uint32_t length) {
+            for (uint32_t seen = longest; seen < length && !longest.compare_exchange_weak(seen, length);) {
+            }
+            return true;
+        };
+
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, readAhead(2, 8)));
+        readTheFirstAndWaitForTheRest(decoder, 7);
+        EXPECT_EQ(longest, 2 * kChunk);
+        EXPECT_EQ(readAll(decoder, 0x1000), m_image);
+    }
+
+    TEST_F(MergedReadDecoderTest, ReadsWaitForRoomInTheMemoryOfTheLargestChunks)
+    {
+        writeChain();
+        // Two chunks ahead with room for four: a read of two holds its stored data too, so only one fits at a time.
+        repo.maxMergedRead = kChunk;
+        recordReads();
+
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, readAhead(2, 2)));
+        std::vector<char> buf(kChunk);
+        ASSERT_TRUE(decoder.read(0, 0x1000, buf.data()));
+        ASSERT_TRUE(waitFor([&] { return decoder.stats().prefetched >= 2; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_LE(decoder.stats().prefetched, 3u);
+        EXPECT_EQ(readAll(decoder, 0x1000), m_image);
+    }
+
+    TEST_F(MergedReadDecoderTest, AFailedReadLeavesItsChunksToReadsOfTheirOwn)
+    {
+        writeChain();
+        recordReads();
+        const std::string merged = readOf(3, 6);
+        auto record = repo.beforeRead;
+        repo.beforeRead = [&, record](const std::string &name, uint64_t offset, uint32_t length) {
+            record(name, offset, length);
+            return name + "@" + std::to_string(offset) + "+" + std::to_string(length) != merged;
+        };
+
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, readAhead(1, 4)));
+        ut::CerrCapture capture;
+        readTheFirstAndWaitForTheRest(decoder, 3);
+        EXPECT_EQ(readAll(decoder, 0x1000), m_image);
+        decoder.close();
+
+        // The message names the data ranges the read was for.
+        const std::string log = capture.text();
+        EXPECT_NE(log.find("data ranges 3 to 6 of backup 'full'"), std::string::npos) << log;
+        EXPECT_EQ(loadsOf(merged), 1);
+        for (size_t i = 3; i <= 6; ++i) {
+            EXPECT_EQ(loadsOf(readOf(i, i)), 1) << i;
+        }
+    }
+
+    TEST_F(MergedReadDecoderTest, ADamagedChunkFailsItsReadsAndNotItsNeighbours)
+    {
+        writeChain();
+        ASSERT_TRUE(repo.corrupt(dataFile("full"), readRecords("full")[4].chunk_offset));
+
+        for (const auto &options : {readAhead(2, 4), blockCache(2)}) {
+            Abr::ChainDecoder decoder;
+            ASSERT_TRUE(openDecoder(decoder, options));
+
+            std::vector<char> buf(kChunk);
+            for (uint32_t c : {0u, 1u, 2u, 3u}) {
+                ASSERT_TRUE(decoder.read(uint64_t(c) * kChunk, kChunk, buf.data())) << c;
+            }
+            EXPECT_FALSE(decoder.read(4 * kChunk, kChunk, buf.data()));
+            for (uint32_t c : {6u, 7u}) {
+                ASSERT_TRUE(decoder.read(uint64_t(c) * kChunk, kChunk, buf.data())) << c;
+                EXPECT_TRUE(std::equal(buf.begin(), buf.end(), m_image.begin() + uint64_t(c) * kChunk)) << c;
+            }
+        }
+    }
+
+    TEST_F(MergedReadDecoderTest, ADataFileCutShortFailsOnlyTheChunksItLacks)
+    {
+        writeChain();
+        repo.find(dataFile("full"))->resize(readRecords("full")[6].chunk_offset + 1);
+
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, readAhead(2, 4)));
+        std::vector<char> buf(7 * kChunk);
+        ASSERT_TRUE(decoder.read(0, 7 * kChunk, buf.data()));
+        EXPECT_TRUE(std::equal(buf.begin(), buf.end(), m_image.begin()));
+        EXPECT_FALSE(decoder.read(7 * kChunk, kChunk, buf.data()));
+    }
+
+    TEST_F(MergedReadDecoderTest, AJumpForwardLeavesRoomToFetchAhead)
+    {
+        // One long full backup, so that the jump goes past everything fetched ahead.
+        Abr::BackupInfo info = chainInfo(false);
+        info.sectors = 64 * kChunk / 512;
+        std::vector<NamedRange> ranges;
+        for (uint32_t c = 0; c < 64; ++c) {
+            ranges.push_back({uint64_t(c) * kChunk, ut::randomBuffer(kChunk, 300 + c)});
+        }
+        writeBackup(info, ranges, "", "full");
+        repo.maxMergedRead = 2 * kChunk;
+
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(decoder.open(openChain({"full"}), {"full"}, readAhead(2, 4)));
+        std::vector<char> buf(kChunk);
+        ASSERT_TRUE(decoder.read(0, kChunk, buf.data()));
+        ASSERT_TRUE(waitFor([&] { return decoder.stats().prefetched >= 4; }));
+
+        ASSERT_TRUE(decoder.read(40 * kChunk, kChunk, buf.data()));
+        const uint64_t before = decoder.stats().prefetched;
+        ASSERT_TRUE(decoder.read(41 * kChunk, kChunk, buf.data()));
+        EXPECT_TRUE(waitFor([&] { return decoder.stats().prefetched > before; }));
+        for (uint32_t c = 42; c < 64; ++c) {
+            ASSERT_TRUE(decoder.read(uint64_t(c) * kChunk, kChunk, buf.data()));
+            EXPECT_EQ(buf, ranges[c].second) << c;
+        }
+    }
+
+    TEST_F(MergedReadDecoderTest, TheBlockCacheFetchesNoMoreAheadThanItsWindow)
+    {
+        writeChain();
+        recordReads();
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, blockCache(2, 64, 4)));
+
+        // Random reads fetch their own chunk each.
+        std::vector<char> buf(0x1000);
+        for (uint32_t c : {6u, 0u, 3u}) {
+            ASSERT_TRUE(decoder.read(uint64_t(c) * kChunk, 0x1000, buf.data()));
+        }
+        EXPECT_EQ(decoder.stats().prefetched, 0u);
+        EXPECT_EQ(decoder.stats().storageReads, 3u);
+
+        // A run starts with one chunk ahead.
+        for (uint64_t offset = 0; offset < 3 * 0x1000; offset += 0x1000) {
+            ASSERT_TRUE(decoder.read(offset, 0x1000, buf.data()));
+        }
+        EXPECT_TRUE(waitFor([&] { return decoder.stats().prefetched == 1; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_EQ(decoder.stats().prefetched, 1u);
+        EXPECT_EQ(loadsOf(readOf(1, 1)), 1);
+    }
+
+    TEST_F(MergedReadDecoderTest, CancelAndCloseEndAReadOfSeveralChunks)
+    {
+        writeChain();
+        Gate gate;
+        std::atomic<bool> holding{false};
+        const uint64_t second = readRecords("full")[1].chunk_offset;
+        repo.beforeRead = [&](const std::string &name, uint64_t offset, uint32_t) {
+            if (name == dataFile("full") && offset == second) {
+                holding = true;
+                gate.wait();
+            }
+            return true;
+        };
+
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, readAhead(1, 4)));
+        std::vector<char> buf(kChunk);
+        ASSERT_TRUE(decoder.read(0, kChunk, buf.data()));
+        ASSERT_TRUE(waitFor([&] { return holding.load(); }));
+
+        bool readResult = true;
+        std::thread reader([&] { readResult = decoder.read(kChunk, kChunk, buf.data()); });
+        const bool waiting = waitFor([&] { return decoder.stats().waits == 1; });
+        decoder.cancel();
+        reader.join();
+        EXPECT_TRUE(waiting);
+        EXPECT_FALSE(readResult);
+
+        gate.open();
+        decoder.close();
+        EXPECT_EQ(decoder.size(), 0u);
+        EXPECT_EQ(repo.stoppedReads, 1);
+    }
+
+    TEST_F(MergedReadDecoderTest, AStopRequestEndsAReadThatWaits)
+    {
+        writeChain();
+        Gate gate;
+        std::atomic<bool> holding{false};
+        const uint64_t second = readRecords("full")[1].chunk_offset;
+        repo.beforeRead = [&](const std::string &name, uint64_t offset, uint32_t) {
+            if (name == dataFile("full") && offset == second) {
+                holding = true;
+                gate.wait();
+            }
+            return true;
+        };
+
+        std::atomic<bool> stop{false};
+        Abr::ChainReadOptions options = readAhead(1, 4);
+        options.stopRequested = [&] { return stop.load(); };
+
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, options));
+        std::vector<char> buf(kChunk);
+        ASSERT_TRUE(decoder.read(0, kChunk, buf.data()));
+        ASSERT_TRUE(waitFor([&] { return holding.load(); }));
+        stop = true;
+        EXPECT_FALSE(decoder.read(kChunk, kChunk, buf.data()));
+        gate.open();
+        decoder.close();
+    }
+
+    //
     // Failures, cancel and close
     //
 

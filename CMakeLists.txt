@@ -89,6 +89,7 @@ add_library(backuplib STATIC
     src/backup_core.cpp
     src/abr_backup.cpp
     src/chain_decoder.cpp
+    src/backup_check.cpp
 )
 
 target_include_directories(backuplib
