@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <aws/core/client/CoreErrors.h>
 #include <aws/core/http/HttpClient.h>
 #include <aws/core/http/HttpClientFactory.h>
 #include <aws/core/http/standard/StandardHttpRequest.h>
@@ -47,6 +48,19 @@ namespace ut
 
         // How many of the next HEAD requests of a key fail, as while the storage is overloaded
         std::map<std::string, int> failingHeads;
+
+        // How many times in a row each range of an object is refused before it is sent
+        int refusalsPerRange = 0;
+
+        // What such a refused read is answered with
+        Aws::Http::HttpResponseCode refusalStatus = Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE;
+        std::string refusalCode = "SlowDown";
+
+        // Sends this many bytes less than a read asked for
+        size_t missingBytes = 0;
+
+        // Answers a read of a range with the whole object, as a server that does not know ranges
+        bool ignoresRanges = false;
 
         // Puts the newest version of an object under Object Lock, so that it cannot be deleted
         void hold(const std::string &key)
@@ -91,21 +105,34 @@ namespace ut
             const std::string key = path.substr(std::min(path.size(), bucketPath.size() + 1));
 
             if (method == HttpMethod::HTTP_PUT && query.empty()) {
-                put(key, *request, *response);
+                add(key, bodyOf(*request), false);
+                response->SetResponseCode(HttpResponseCode::OK);
+            } else if (method == HttpMethod::HTTP_PUT && query.count("uploadId")) {
+                m_uploads[key] += bodyOf(*request);
+                response->AddHeader("ETag", "part");
+                response->SetResponseCode(HttpResponseCode::OK);
+            } else if (method == HttpMethod::HTTP_POST && query.count("uploadId")) {
+                add(key, m_uploads[key], false);
+                m_uploads.erase(key);
+                response->SetResponseCode(HttpResponseCode::OK);
+                writeBody(*response, "<CompleteMultipartUploadResult/>");
             } else if (method == HttpMethod::HTTP_POST && query.count("uploads")) {
-                // An upload stores nothing before it is completed, which these tests do not need
+                // The parts of an upload come in order, and one upload of a key at a time
                 response->SetResponseCode(HttpResponseCode::OK);
                 writeBody(*response, "<InitiateMultipartUploadResult><UploadId>upload</UploadId>"
                                      "</InitiateMultipartUploadResult>");
             } else if (method == HttpMethod::HTTP_DELETE && query.count("uploadId")) {
+                m_uploads.erase(key);
                 response->SetResponseCode(HttpResponseCode::NO_CONTENT);
             } else if (method == HttpMethod::HTTP_HEAD && failingHeads[key] > 0) {
                 --failingHeads[key];
                 fail(*response, HttpResponseCode::SERVICE_UNAVAILABLE, "SlowDown");
             } else if (readsDenied && (method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD)) {
                 fail(*response, HttpResponseCode::FORBIDDEN, "AccessDenied");
+            } else if (method == HttpMethod::HTTP_GET && query.count("retention")) {
+                fail(*response, HttpResponseCode::NOT_FOUND, "NoSuchObjectLockConfiguration");
             } else if ((method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD) && query.empty()) {
-                get(key, *response);
+                get(key, *request, *response);
             } else if (method == HttpMethod::HTTP_DELETE) {
                 const auto versionId = query.find("versionId");
                 remove(key, versionId == query.end() ? "" : versionId->second.c_str(), *response);
@@ -155,18 +182,15 @@ namespace ut
             versions.push_back({ versioned ? "v" + std::to_string(++m_lastId) : "", body, deleteMarker });
         }
 
-        void put(const std::string &key, const Request &request, Response &response)
+        static std::string bodyOf(const Request &request)
         {
-            std::string body;
-            if (request.GetContentBody()) {
-                body.assign(std::istreambuf_iterator<char>(*request.GetContentBody()),
-                            std::istreambuf_iterator<char>());
+            if (!request.GetContentBody()) {
+                return "";
             }
-            add(key, body, false);
-            response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+            return { std::istreambuf_iterator<char>(*request.GetContentBody()), std::istreambuf_iterator<char>() };
         }
 
-        void get(const std::string &key, Response &response)
+        void get(const std::string &key, const Request &request, Response &response)
         {
             const auto object = m_objects.find(key);
             if (object == m_objects.end() || object->second.back().deleteMarker) {
@@ -175,11 +199,26 @@ namespace ut
             }
 
             const Version &newest = object->second.back();
+            std::string body = newest.body;
+            if (request.HasHeader("range")) {
+                const std::string range = request.GetHeaderValue("range").c_str(); // bytes=<first>-<last>
+                if (m_refusals[key + " " + range]++ < refusalsPerRange) {
+                    fail(response, refusalStatus, refusalCode);
+                    return;
+                }
+                if (!ignoresRanges) {
+                    const size_t first = std::stoull(range.substr(range.find('=') + 1));
+                    const size_t last = std::stoull(range.substr(range.find('-') + 1));
+                    body = body.substr(first, last - first + 1);
+                }
+                body.resize(body.size() - std::min(body.size(), missingBytes));
+            }
+
             response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
             if (!newest.id.empty()) {
                 response.AddHeader("x-amz-version-id", newest.id.c_str());
             }
-            writeBody(response, newest.body);
+            writeBody(response, body);
         }
 
         void list(const std::string &prefix, Response &response) const
@@ -218,6 +257,8 @@ namespace ut
         }
 
         std::map<std::string, std::vector<Version>> m_objects;
+        std::map<std::string, std::string> m_uploads; // what the pending upload of a key holds so far
+        std::map<std::string, int> m_refusals;
         int m_lastId = 0;
     };
 
@@ -266,7 +307,16 @@ namespace ut
                 Aws::Utils::RateLimits::RateLimiterInterface *,
                 Aws::Utils::RateLimits::RateLimiterInterface *) const override
             {
-                return m_storage->answer(request);
+                auto response = m_storage->answer(request);
+
+                // The SDK's own client on Linux reports a body that the stream of the caller did not take as an error
+                // of its own, whatever the storage answered
+                response->GetResponseBody().flush();
+                if (response->GetResponseBody().fail()) {
+                    response->SetClientErrorType(Aws::Client::CoreErrors::INTERNAL_FAILURE);
+                    response->SetClientErrorMessage("Failed to flush response stream");
+                }
+                return response;
             }
 
         private:

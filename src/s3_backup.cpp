@@ -14,6 +14,8 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <streambuf>
+#include <string>
 
 #include <aws/core/auth/AWSCredentialsProviderChain.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
@@ -45,6 +47,106 @@ namespace
     constexpr long kS3ConnectTimeoutMs = 5000;
     // How long a request may go without data before it is tried again.
     constexpr long kS3RequestTimeoutMs = 30000;
+
+    //
+    // Takes the answer to a read into the buffer of the caller, without a copy in between.
+    //
+    // A storage that refuses a read answers with a text, which may be longer than the data asked for. The SDK has to
+    // get that text whole to see that the error is a temporary one and ask again, so what the buffer has no room for
+    // is kept apart. Only what was written can be read back, as anything the buffer held before would spoil the text.
+    //
+    class ReadBuffer : public std::streambuf
+    {
+    public:
+        ReadBuffer(void *pData, size_t size)
+            : m_pData(static_cast<char*>(pData))
+            , m_size(size)
+        {
+        }
+
+    protected:
+        std::streamsize xsputn(const char *pSource, std::streamsize count) override
+        {
+            const size_t length = static_cast<size_t>(count);
+            const size_t direct = std::min(length, m_size - m_direct);
+
+            if (length - direct > kMaxRest - m_rest.size()) {
+                return 0;
+            }
+
+            std::copy_n(pSource, direct, m_pData + m_direct);
+            m_direct += direct;
+            m_rest.append(pSource + direct, length - direct);
+            return count;
+        }
+
+        int_type overflow(int_type symbol) override
+        {
+            if (traits_type::eq_int_type(symbol, traits_type::eof())) {
+                return traits_type::not_eof(symbol);
+            }
+            const char byte = traits_type::to_char_type(symbol);
+            return xsputn(&byte, 1) == 1 ? symbol : traits_type::eof();
+        }
+
+        // Only the text of an error is read back, so a copy of it costs nothing
+        int_type underflow() override
+        {
+            const size_t position = gptr() - eback();
+            if (position == m_direct + m_rest.size()) {
+                return traits_type::eof();
+            }
+
+            m_text.assign(m_pData, m_direct);
+            m_text += m_rest;
+            setg(m_text.data(), m_text.data() + position, m_text.data() + m_text.size());
+            return traits_type::to_int_type(*gptr());
+        }
+
+        // Tells how much was written or read, which is all the SDK asks for
+        pos_type seekoff(off_type offset, std::ios_base::seekdir from, std::ios_base::openmode which) override
+        {
+            if (offset != 0 || from != std::ios_base::cur) {
+                return pos_type(off_type(-1));
+            }
+            return pos_type(which == std::ios_base::out ? static_cast<off_type>(m_direct + m_rest.size())
+                                                        : static_cast<off_type>(gptr() - eback()));
+        }
+
+        // Reads from the start again
+        pos_type seekpos(pos_type position, std::ios_base::openmode which) override
+        {
+            if (position != pos_type(0) || which != std::ios_base::in) {
+                return pos_type(off_type(-1));
+            }
+            setg(eback(), eback(), egptr());
+            return position;
+        }
+
+    private:
+        // More than any error text. An answer longer than this is not one, and fails the read.
+        static constexpr size_t kMaxRest = 64 * 1024;
+
+        char *m_pData;
+        size_t m_size;
+        size_t m_direct = 0;    // written to the buffer of the caller
+        std::string m_rest;     // written after that
+        std::string m_text;     // both, once they are read back
+    };
+
+    class ReadStream : public Aws::IOStream
+    {
+    public:
+        ReadStream(void *pData, size_t size)
+            : Aws::IOStream(nullptr)
+            , m_buffer(pData, size)
+        {
+            rdbuf(&m_buffer);
+        }
+
+    private:
+        ReadBuffer m_buffer;
+    };
 }
 
 namespace Abr
@@ -1496,7 +1598,6 @@ bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uin
 
     S3FileHandle *pFile = static_cast<S3FileHandle*>(hFile);
     auto pClient = static_cast<S3BackupManager*>(&*m_pManager)->getS3Client();
-    Aws::Utils::Stream::PreallocatedStreamBuf streambuf(reinterpret_cast<uint8_t*>(pDataBuf), dataLength);
 
     Aws::S3::Model::GetObjectRequest request;
     request.SetBucket(m_pManager->getFolder());
@@ -1504,19 +1605,23 @@ bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uin
     std::string range = "bytes=" + std::to_string(offset) + "-" + std::to_string(offset + dataLength - 1);
     request.SetRange(range);
 
-    // Each of the SDK's attempts writes from the start of the buffer, also after one that failed midway, and an
-    // error body is read from where it was written. PreallocatedStreamBuf moves a position only when asked for that
-    // one alone.
-    request.SetResponseStreamFactory([&streambuf]() {
-        streambuf.pubseekpos(0, std::ios_base::out);
-        streambuf.pubseekpos(0, std::ios_base::in);
-        return Aws::New<Aws::IOStream>("", &streambuf);
+    // Each of the SDK's attempts gets a stream of its own, and so writes from the start of the buffer, also after one
+    // that failed midway.
+    request.SetResponseStreamFactory([pDataBuf, dataLength]() {
+        return Aws::New<ReadStream>("ReadStream", pDataBuf, dataLength);
     });
 
     auto outcome = pClient->GetObject(request);
 
     if (!outcome.IsSuccess()) {
         std::cerr << "Error Getting object: " << outcome.GetError().GetMessage() << std::endl;
+        return false;
+    }
+
+    const auto received = static_cast<std::streamoff>(outcome.GetResult().GetBody().tellp());
+    if (received != static_cast<std::streamoff>(dataLength)) {
+        std::cerr << "Error Getting object: the storage sent " << received << " bytes of '" << pFile->m_filename
+                  << "' at offset " << offset << " in place of " << dataLength << std::endl;
         return false;
     }
 

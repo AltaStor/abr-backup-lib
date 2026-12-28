@@ -3,7 +3,8 @@
 //
 // Tests for Abr::S3BackupManager, against an S3 storage in memory
 //
-// They check what a removal deletes, and that a new backup never takes the place of a stored one.
+// They check what a removal deletes, that a new backup never takes the place of a stored one, and that a read
+// gets over an error that lasts for a moment.
 // A name may hold only a metadata blob, such as the manifest of a VM next to the backups of its disks.
 // Deleting it has to work without the index and the data that a backup of a disk has.
 //
@@ -13,6 +14,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "abr_backup_format.h"
 #include "s3_backup.h"
@@ -78,6 +80,34 @@ namespace
 
             std::shared_ptr<Abr::IBackup> backup;
             return manager->createBackup(kPath, name, info, backup) && backup->finalizeBackup();
+        }
+
+        // A backup of a disk with one block of data
+        void writeBackup(const std::string &name, std::vector<char> block)
+        {
+            Abr::BackupInfo info = {};
+            info.sectors = 0x1000;
+            info.sectorSize = 512;
+            info.phySectorSize = 512;
+            info.compression = 3;
+
+            std::shared_ptr<Abr::IBackup> backup;
+            ASSERT_TRUE(manager->createBackup(kPath, name, info, backup));
+            ASSERT_TRUE(backup->saveDataRange(block.data(), static_cast<uint32_t>(block.size()), 0));
+            ASSERT_TRUE(backup->finalizeBackup());
+        }
+
+        // Reads the block back, over what an earlier read has left in the buffer
+        bool readsBack(const std::string &name, const std::vector<char> &block)
+        {
+            std::shared_ptr<Abr::IRestore> restore;
+            std::vector<char> data(block.size(), 'x');
+            std::vector<char> checked(block.size(), 'x');
+
+            return manager->openBackup(kPath, name, restore) &&
+                   restore->checkDataRange(0, checked) &&
+                   restore->loadDataRange(0, data.data(), static_cast<uint32_t>(data.size()), 0) &&
+                   data == block;
         }
 
         bool isStored(const std::string &name) const
@@ -218,5 +248,75 @@ namespace
         EXPECT_FALSE(writeBackup("disk"));
         EXPECT_TRUE(cerr.contains("already exists")) << cerr.text();
         EXPECT_TRUE(isStored("disk"));
+    }
+
+    // A block that compresses to less than the text of an error, and one that stays longer than it
+    const std::vector<char> kSmallBlock(4096, 'a');
+    const std::vector<char> kLargeBlock = ut::randomBuffer(4096, 1);
+
+    TEST_F(S3BackupManagerTest, ReadsAgainWhileTheStorageIsBusy)
+    {
+        ASSERT_NO_FATAL_FAILURE(writeBackup("small", kSmallBlock));
+        ASSERT_NO_FATAL_FAILURE(writeBackup("large", kLargeBlock));
+        storage->refusalsPerRange = 1;
+
+        ut::CerrCapture cerr;
+        EXPECT_TRUE(readsBack("small", kSmallBlock)) << cerr.text();
+        EXPECT_TRUE(readsBack("large", kLargeBlock)) << cerr.text();
+    }
+
+    TEST_F(S3BackupManagerTest, ReadsAgainAfterAnErrorThatOnlyItsTextTellsToBeTemporary)
+    {
+        // The status 400 alone is not tried again
+        ASSERT_NO_FATAL_FAILURE(writeBackup("small", kSmallBlock));
+        ASSERT_NO_FATAL_FAILURE(writeBackup("large", kLargeBlock));
+        storage->refusalsPerRange = 1;
+        storage->refusalStatus = Aws::Http::HttpResponseCode::BAD_REQUEST;
+        storage->refusalCode = "RequestTimeout";
+
+        ut::CerrCapture cerr;
+        EXPECT_TRUE(readsBack("small", kSmallBlock)) << cerr.text();
+        EXPECT_TRUE(readsBack("large", kLargeBlock)) << cerr.text();
+    }
+
+    TEST_F(S3BackupManagerTest, NamesTheErrorOfTheStorageThatFailsARead)
+    {
+        ASSERT_NO_FATAL_FAILURE(writeBackup("small", kSmallBlock));
+
+        std::shared_ptr<Abr::IRestore> restore;
+        ASSERT_TRUE(manager->openBackup(kPath, "small", restore));
+        storage->refusalsPerRange = 100;
+        storage->refusalStatus = Aws::Http::HttpResponseCode::FORBIDDEN;
+        storage->refusalCode = "AccessDenied";
+
+        ut::CerrCapture cerr;
+        std::vector<char> buffer(4096, 'x');
+        EXPECT_FALSE(restore->checkDataRange(0, buffer));
+        EXPECT_TRUE(cerr.contains("Error Getting object: AccessDenied")) << cerr.text();
+    }
+
+    TEST_F(S3BackupManagerTest, RefusesAnAnswerOfAnotherLength)
+    {
+        ASSERT_NO_FATAL_FAILURE(writeBackup("small", kSmallBlock));
+
+        std::shared_ptr<Abr::IRestore> restore;
+        ASSERT_TRUE(manager->openBackup(kPath, "small", restore));
+        std::vector<char> buffer;
+
+        {
+            storage->missingBytes = 1;
+            ut::CerrCapture cerr;
+            EXPECT_FALSE(restore->checkDataRange(0, buffer));
+            EXPECT_TRUE(cerr.contains("Error Getting object: the storage sent ")) << cerr.text();
+        }
+
+        storage->missingBytes = 0;
+        EXPECT_TRUE(restore->checkDataRange(0, buffer));
+
+        // The whole index object comes back for its header, and is longer than it
+        storage->ignoresRanges = true;
+        ut::CerrCapture cerr;
+        EXPECT_FALSE(manager->openBackup(kPath, "small", restore));
+        EXPECT_TRUE(cerr.contains("Error Getting object: the storage sent ")) << cerr.text();
     }
 }
