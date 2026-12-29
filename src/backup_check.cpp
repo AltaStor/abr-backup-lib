@@ -84,7 +84,11 @@ namespace
                     if (stopRequested()) {
                         return false;
                     }
-                    onRange(i, m_intact[i] || m_backup.checkDataRange(i, m_alone));
+                    const bool intact = m_intact[i] || m_backup.checkDataRange(i, m_alone);
+                    if (!intact && (stopRequested() || m_backup.storageIsDown())) {
+                        return false;
+                    }
+                    onRange(i, intact);
                 }
             }
             return true;

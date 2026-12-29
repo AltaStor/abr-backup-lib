@@ -560,7 +560,7 @@ struct Abr::ChainDecoder::State
         if (giveUp) {
             return nullptr;
         }
-        std::cerr << error + "\nError: failed to read data ranges " + std::to_string(first.range) + " to "
+        std::cerr << error + "\nWarning: failed to read data ranges " + std::to_string(first.range) + " to "
                          + std::to_string(chunks[taken.back()].range) + " of backup '"
                          + backupName(names, first.backup) + "' at once, each is read again when it is needed\n";
         return nullptr;

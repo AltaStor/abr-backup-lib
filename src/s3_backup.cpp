@@ -156,6 +156,24 @@ namespace
     private:
         ReadBuffer m_buffer;
     };
+
+    // The SDK tells which errors are temporary. It also says so of a request that its limit on retries, shared by all
+    // requests of a client, kept from being tried again.
+    template<typename OutcomeT>
+    Abr::AttemptResult attemptResult(const OutcomeT &outcome)
+    {
+        if (outcome.IsSuccess()) {
+            return Abr::AttemptResult::Done;
+        }
+        return outcome.GetError().ShouldRetry() ? Abr::AttemptResult::Busy : Abr::AttemptResult::Failed;
+    }
+
+    // What to add to the error of a request that was tried for longer than the SDK does
+    std::string triedFor(std::chrono::milliseconds waited)
+    {
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(waited).count();
+        return seconds < 10 ? "" : " (tried for " + std::to_string(seconds) + " s)";
+    }
 }
 
 namespace Abr
@@ -234,6 +252,8 @@ namespace Abr
             return kS3MergedReadSize;
         }
 
+        bool storageIsDown() override;
+
     protected:   
         Handle openFile(const std::string &fullName) override;
 
@@ -299,6 +319,7 @@ bool Abr::S3BackupManager::initialize(const Abr::BackupManagerParams& params)
     }
     
     m_params = reinterpret_cast<const S3BackupManagerParams &>(params);
+    m_retry = std::make_unique<RequestRetry>(m_params.m_retryTimes, m_params.m_stopRequested);
 
     // A default configuration asks the EC2 instance metadata service for the region.
     // Only an EC2 instance has that service. Anywhere else the question waits for a connection to time out,
@@ -1456,11 +1477,21 @@ bool Abr::S3Backup::create(const std::string &path, const std::string &name,
 bool Abr::S3Backup::writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength)
 {
     S3FileHandle *pFile = static_cast<S3FileHandle*>(hFile);
-    auto pClient = static_cast<S3BackupManager*>(&*m_pManager)->getS3Client();
+    auto pManager = static_cast<S3BackupManager*>(&*m_pManager);
+    auto pClient = pManager->getS3Client();
+    std::chrono::milliseconds waited{0};
 
-    // The request reads straight from the caller's buffer, which may be gigabytes large
-    Aws::Utils::Stream::PreallocatedStreamBuf streambuf(static_cast<unsigned char*>(pDataBuf), dataLength);
-    auto data = Aws::MakeShared<Aws::IOStream>("PutObjectBuffer", &streambuf);
+    // Sends a request with the data. It reads straight from the caller's buffer, which may be gigabytes large, and from
+    // its start in each attempt.
+    const auto send = [&](auto request, auto &outcome, auto &&put) {
+        return pManager->getRetry().run([&] {
+            Aws::Utils::Stream::PreallocatedStreamBuf streambuf(static_cast<unsigned char*>(pDataBuf), dataLength);
+            auto attempt = request;
+            attempt.SetBody(Aws::MakeShared<Aws::IOStream>("PutObjectBuffer", &streambuf));
+            outcome = put(attempt);
+            return attemptResult(outcome);
+        }, nullptr, &waited) == AttemptResult::Done;
+    };
 
     if (pFile->m_isMultiPart) {
         if (pFile->m_nextPartNumber > S3PartPlan::kMaxParts) {
@@ -1475,16 +1506,14 @@ bool Abr::S3Backup::writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength)
         request.SetKey(pFile->m_filename);
         request.SetUploadId(pFile->m_uploadID);
         request.SetPartNumber(pFile->m_nextPartNumber++);
-        request.SetBody(data);
         if (pFile->m_checksums) {
             // The SDK calculates it while it sends the part
             request.SetChecksumAlgorithm(Aws::S3::Model::ChecksumAlgorithm::CRC32C);
         }
 
-        auto outcome = pClient->UploadPart(request);
-
-        if (!outcome.IsSuccess()) {
-            std::cerr << "Error: uploadPart: " << outcome.GetError().GetMessage() << std::endl;
+        Aws::S3::Model::UploadPartOutcome outcome;
+        if (!send(request, outcome, [&](const auto &attempt) { return pClient->UploadPart(attempt); })) {
+            std::cerr << "Error: uploadPart: " << outcome.GetError().GetMessage() << triedFor(waited) << std::endl;
             return false;
         }
 
@@ -1504,13 +1533,11 @@ bool Abr::S3Backup::writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength)
         Aws::S3::Model::PutObjectRequest request;
         request.SetBucket(m_pManager->getFolder());
         request.SetKey(pFile->m_filename);
-        request.SetBody(data);
         S3BackupManager::applyRetention(m_retention, request);
 
-        auto outcome = pClient->PutObject(request);
-
-        if (!outcome.IsSuccess()) {
-            std::cerr << "Error: putObject: " << outcome.GetError().GetMessage() << std::endl;
+        Aws::S3::Model::PutObjectOutcome outcome;
+        if (!send(request, outcome, [&](const auto &attempt) { return pClient->PutObject(attempt); })) {
+            std::cerr << "Error: putObject: " << outcome.GetError().GetMessage() << triedFor(waited) << std::endl;
             return false;
         }
     }
@@ -1554,6 +1581,7 @@ bool Abr::S3Backup::closeFile(Handle hFile, bool bDelete)
         return true;
     }
 
+    RequestRetry &retry = static_cast<S3BackupManager*>(&*m_pManager)->getRetry();
     bool ok = true;
     if (pFile->m_isMultiPart && pFile->m_parts.empty()) {
         // Nothing was ever written to this data file: the image held no data at
@@ -1586,10 +1614,15 @@ bool Abr::S3Backup::closeFile(Handle hFile, bool bDelete)
                 std::stringstream::in | std::stringstream::out | std::stringstream::binary));
         S3BackupManager::applyRetention(m_retention, request);
 
-        auto outcome = pClient->PutObject(request);
+        Aws::S3::Model::PutObjectOutcome outcome;
+        std::chrono::milliseconds waited{0};
+        retry.run([&] {
+            outcome = pClient->PutObject(request);
+            return attemptResult(outcome);
+        }, nullptr, &waited);
 
         if (!outcome.IsSuccess()) {
-            std::cerr << "Error: putObject: " << outcome.GetError().GetMessage() << std::endl;
+            std::cerr << "Error: putObject: " << outcome.GetError().GetMessage() << triedFor(waited) << std::endl;
             ok = false;
         }
     } else if (pFile->m_isMultiPart) {
@@ -1602,7 +1635,17 @@ bool Abr::S3Backup::closeFile(Handle hFile, bool bDelete)
         request.SetUploadId(pFile->m_uploadID);
         request.SetMultipartUpload(completedMultipartUpload);
 
-        auto outcome = pClient->CompleteMultipartUpload(request);
+        // The last request of an upload that may have taken hours, so it waits for a busy storage as the parts do
+        std::chrono::milliseconds waited{0};
+        const auto complete = [&] {
+            Aws::S3::Model::CompleteMultipartUploadOutcome result;
+            retry.run([&] {
+                result = pClient->CompleteMultipartUpload(request);
+                return attemptResult(result);
+            }, nullptr, &waited);
+            return result;
+        };
+        auto outcome = complete();
 
         // A storage that took the checksums of the parts wants them named here, and Garage 1 does so without having
         // said that it took them. Any other storage is expected to pass over them. One that refuses the request for
@@ -1614,7 +1657,7 @@ bool Abr::S3Backup::closeFile(Handle hFile, bool bDelete)
             }
             completedMultipartUpload.SetParts(pFile->m_parts);
             request.SetMultipartUpload(completedMultipartUpload);
-            auto second = pClient->CompleteMultipartUpload(request);
+            auto second = complete();
             if (second.IsSuccess()) {
                 outcome = std::move(second);
             }
@@ -1624,7 +1667,8 @@ bool Abr::S3Backup::closeFile(Handle hFile, bool bDelete)
             // A failed completion leaves the object absent or truncated. Return
             // failure so the backup is reported as failed instead of silently
             // recording an unrestorable backup as successful.
-            std::cerr << "Error completing multipart upload: " << outcome.GetError().GetMessage() << std::endl;
+            std::cerr << "Error completing multipart upload: " << outcome.GetError().GetMessage() << triedFor(waited)
+                      << std::endl;
             ok = false;
 
             // The upload stays pending after a failed completion, with its parts
@@ -1675,7 +1719,8 @@ bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uin
     }
 
     S3FileHandle *pFile = static_cast<S3FileHandle*>(hFile);
-    auto pClient = static_cast<S3BackupManager*>(&*m_pManager)->getS3Client();
+    auto pManager = static_cast<S3BackupManager*>(&*m_pManager);
+    auto pClient = pManager->getS3Client();
 
     Aws::S3::Model::GetObjectRequest request;
     request.SetBucket(m_pManager->getFolder());
@@ -1683,8 +1728,8 @@ bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uin
     std::string range = "bytes=" + std::to_string(offset) + "-" + std::to_string(offset + dataLength - 1);
     request.SetRange(range);
 
-    // Each of the SDK's attempts gets a stream of its own, and so writes from the start of the buffer, also after one
-    // that failed midway.
+    // Each attempt gets a stream of its own, and so writes from the start of the buffer, also after one that failed
+    // midway.
     request.SetResponseStreamFactory([pDataBuf, dataLength]() {
         return Aws::New<ReadStream>("ReadStream", pDataBuf, dataLength);
     });
@@ -1694,10 +1739,15 @@ bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uin
         request.SetContinueRequestHandler([pStop](const Aws::Http::HttpRequest *) { return !*pStop; });
     }
 
-    auto outcome = pClient->GetObject(request);
+    Aws::S3::Model::GetObjectOutcome outcome;
+    std::chrono::milliseconds waited{0};
+    const auto result = pManager->getRetry().run([&] {
+        outcome = pClient->GetObject(request);
+        return attemptResult(outcome);
+    }, pStop, &waited);
 
-    if (!outcome.IsSuccess()) {
-        error = "Error Getting object: " + outcome.GetError().GetMessage();
+    if (result != AttemptResult::Done) {
+        error = "Error Getting object: " + outcome.GetError().GetMessage() + triedFor(waited);
         return false;
     }
 
@@ -1710,6 +1760,19 @@ bool Abr::S3Restore::readFile(Handle hFile, void *pDataBuf, uint64_t offset, uin
     }
 
     return true;
+}
+
+bool Abr::S3Restore::storageIsDown()
+{
+    if (!static_cast<S3BackupManager*>(&*m_pManager)->getRetry().resting()) {
+        return false;
+    }
+
+    // The index was read when the backup was opened, so only a storage that gives out nothing refuses it now
+    S3FileHandle index(join_backup_path(m_path, m_name) + Abr::INDEX_FILE_EXT, false);
+    char byte;
+    std::string error;
+    return !readFile(&index, &byte, 0, sizeof(byte), error, nullptr);
 }
 
 bool Abr::S3Restore::fileState(Handle hFile, StoredFileState &state, std::string &error)

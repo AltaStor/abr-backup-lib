@@ -6,6 +6,10 @@
 #pragma once
 
 #include "abr_backup.h"
+#include "abr_retry.h"
+
+#include <functional>
+#include <memory>
 
 #include <aws/core/Aws.h>
 #include <aws/core/utils/DateTime.h>
@@ -104,6 +108,11 @@ namespace Abr
         int     m_immutabilityDays = 0; // retention period new backups are held for, in days
         bool    m_pathStyle = false;
         bool    m_verifyTls = true;
+
+        // How long the data and the index of a backup are asked for, or sent, while the storage is busy
+        RetryTimes m_retryTimes;
+        // Asked while a request waits to be tried again, from any thread. True ends the wait, and the request fails.
+        std::function<bool()> m_stopRequested;
     };
 
     class S3BackupManager : public IBackupManager, public std::enable_shared_from_this<S3BackupManager>
@@ -157,6 +166,12 @@ namespace Abr
 
         Aws::S3::S3Client *getS3Client() {
             return m_s3_client;
+        }
+
+        // For the requests that a backup, a restore or a check cannot do without. The others keep to the few attempts
+        // of the SDK, since callers give a listing 30 s.
+        RequestRetry &getRetry() {
+            return *m_retry;
         }
 
         // Turns the settings a probe found into the immutability that is actually
@@ -270,6 +285,7 @@ namespace Abr
                                 const ObjectLockRetention &retention);
 
         Aws::S3::S3Client *m_s3_client;
+        std::unique_ptr<RequestRetry> m_retry;
 
         S3BackupManagerParams m_params;
     };

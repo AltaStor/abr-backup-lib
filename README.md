@@ -93,6 +93,8 @@ use them where the storage gains by it.
 [inc/abr_check.h](inc/abr_check.h) checks every chunk of a backup on several
 threads and reports each in order. A chunk that does not pass within a merged
 read is read once more alone, so damage is reported for that chunk only.
+It ends early when the storage gives out no data any more
+(`IRestore::storageIsDown()`), since that says nothing about the backup.
 
 A chain of backups, a full one and the incrementals taken on top of it, is
 read as one disk through [inc/abr_chain.h](inc/abr_chain.h):
@@ -142,6 +144,9 @@ apart. See [doc/abr-backup-format.md](doc/abr-backup-format.md#encryption).
   backups of large disks keep small parts. A disk over 47 TiB is refused.
   Each part is sent with its CRC32C, and the storage is asked to keep the one
   of the whole object. Storage that does not know them works as well.
+  Reads of a backup and the requests of its upload are tried for 45 s while the
+  storage is busy, longer than the three attempts of the SDK. `m_retryTimes`
+  sets the times, and `m_stopRequested` ends the pauses.
   With a region or an endpoint named, the client does not ask the EC2
   instance metadata service for a region, a question that outside EC2 only
   waits for a timeout.
@@ -205,7 +210,10 @@ GoogleTest-based tests that exercise the library's internals directly
   memory: deleting names that hold only metadata, and earlier versions;
   creating a backup under a name that is taken or cannot be checked; the
   checksum of the data object, with storage that keeps it, ignores it, refuses
-  it, or tells one of the parts.
+  it, or tells one of the parts; reads and uploads while the storage is busy,
+  and a check of a backup on storage that is down.
+- `test_retry.cpp` — `RequestRetry`: which errors are tried again, for how
+  long, and what ends the pauses.
 - `test_backup_manager_factory.cpp` — `createBackupManager` mode
   dispatch and error handling.
 - `test_chain_decoder.cpp` — the chain plan, and `ChainDecoder` in both

@@ -5,6 +5,7 @@
 //
 // They check what a removal deletes, that a new backup never takes the place of a stored one, and that a read
 // gets over an error that lasts for a moment.
+// A storage may also be busy for longer than the SDK tries, which neither a read nor an upload may fail for.
 // They also check what a backup finds out about its data object from the checksum the storage keeps with it.
 // A name may hold only a metadata blob, such as the manifest of a VM next to the backups of its disks.
 // Deleting it has to work without the index and the data that a backup of a disk has.
@@ -12,12 +13,14 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "abr_backup_format.h"
+#include "abr_check.h"
 #include "s3_backup.h"
 
 #include "memory_s3.h"
@@ -44,7 +47,11 @@ namespace
         void SetUp() override
         {
             Aws::Http::SetHttpClientFactory(Aws::MakeShared<ut::MemoryS3ClientFactory>("MemoryS3", storage));
+            openManager(Abr::RetryTimes());
+        }
 
+        void openManager(const Abr::RetryTimes &times)
+        {
             Abr::S3BackupManagerParams params;
             params.m_size = sizeof(params);
             params.m_folder = ut::MemoryS3::BUCKET;
@@ -53,6 +60,7 @@ namespace
             params.m_accessKey = "access";
             params.m_secretKey = "secret";
             params.m_pathStyle = true;
+            params.m_retryTimes = times;
 
             manager = std::make_shared<Abr::S3BackupManager>();
             ASSERT_TRUE(manager->initialize(params));
@@ -294,6 +302,105 @@ namespace
         std::vector<char> buffer(4096, 'x');
         EXPECT_FALSE(restore->checkDataRange(0, buffer));
         EXPECT_TRUE(cerr.contains("Error Getting object: AccessDenied")) << cerr.text();
+    }
+
+    //
+    // A storage that is busy for longer than the three attempts of the SDK
+    //
+
+    class BusyS3Test : public S3BackupManagerTest
+    {
+    protected:
+        void SetUp() override
+        {
+            Aws::Http::SetHttpClientFactory(Aws::MakeShared<ut::MemoryS3ClientFactory>("MemoryS3", storage));
+
+            Abr::RetryTimes times;
+            times.firstPause = std::chrono::milliseconds(10);
+            openManager(times);
+        }
+
+        // Gives up after the attempts of the SDK, as at the end of a long wait
+        void giveUpSoon()
+        {
+            Abr::RetryTimes times;
+            times.total = std::chrono::milliseconds(0);
+            openManager(times);
+        }
+
+        // Checks the data of a backup that was opened before the storage became busy. Tells which ranges are damaged.
+        bool check(const std::shared_ptr<Abr::IRestore> &restore, std::vector<uint32_t> &damaged)
+        {
+            return Abr::checkDataRanges(*restore, 1, [] { return false; }, [&](uint32_t i, bool intact) {
+                if (!intact) {
+                    damaged.push_back(i);
+                }
+            });
+        }
+    };
+
+    TEST_F(BusyS3Test, ReadsAreTriedForLonger)
+    {
+        ASSERT_NO_FATAL_FAILURE(writeBackup("large", kLargeBlock));
+        storage->refusalsPerRange = 4;
+
+        ut::CerrCapture cerr;
+        EXPECT_TRUE(readsBack("large", kLargeBlock)) << cerr.text();
+        EXPECT_EQ(cerr.text(), "");
+    }
+
+    TEST_F(BusyS3Test, UploadsAreTriedForLonger)
+    {
+        // First the data, then the end of its upload
+        storage->refusedPuts = 4;
+        ut::CerrCapture cerr;
+        ASSERT_NO_FATAL_FAILURE(writeBackup("data", kLargeBlock)) << cerr.text();
+        EXPECT_TRUE(readsBack("data", kLargeBlock)) << cerr.text();
+
+        storage->refusedCompletions = 4;
+        ASSERT_NO_FATAL_FAILURE(writeBackup("end", kLargeBlock)) << cerr.text();
+        EXPECT_TRUE(readsBack("end", kLargeBlock)) << cerr.text();
+        EXPECT_EQ(cerr.text(), "");
+    }
+
+    TEST_F(BusyS3Test, ABackupWithoutDataIsTriedForLonger)
+    {
+        // Its data object is written on its own, and then its index
+        storage->refusedPuts = 4;
+        ut::CerrCapture cerr;
+        EXPECT_TRUE(writeBackup("empty")) << cerr.text();
+        EXPECT_TRUE(isStored("empty"));
+    }
+
+    TEST_F(BusyS3Test, AStorageThatIsDownDamagesNoBackup)
+    {
+        ASSERT_NO_FATAL_FAILURE(writeBackup("large", kLargeBlock));
+        giveUpSoon();
+        std::shared_ptr<Abr::IRestore> restore;
+        ASSERT_TRUE(manager->openBackup(kPath, "large", restore));
+        storage->refusalsPerRange = 1000;
+
+        ut::CerrCapture cerr;
+        std::vector<uint32_t> damaged;
+        EXPECT_FALSE(check(restore, damaged));
+        EXPECT_TRUE(damaged.empty());
+        EXPECT_TRUE(cerr.contains("Error Getting object: SlowDown\n")) << cerr.text();
+    }
+
+    TEST_F(BusyS3Test, DataThatCannotBeReadIsDamagedWhileTheStorageAnswers)
+    {
+        // As an object that its storage has lost a part of
+        ASSERT_NO_FATAL_FAILURE(writeBackup("large", kLargeBlock));
+        giveUpSoon();
+        std::shared_ptr<Abr::IRestore> restore;
+        ASSERT_TRUE(manager->openBackup(kPath, "large", restore));
+        storage->refusalsPerRange = 1000;
+        storage->refusedKey = kPath + "/large" + Abr::DATA_FILE_EXT;
+
+        ut::CerrCapture cerr;
+        std::vector<uint32_t> damaged;
+        EXPECT_TRUE(check(restore, damaged));
+        EXPECT_EQ(damaged, std::vector<uint32_t>{0});
     }
 
     TEST_F(S3BackupManagerTest, RefusesAnAnswerOfAnotherLength)

@@ -55,6 +55,14 @@ namespace ut
         // How many times in a row each range of an object is refused before it is sent
         int refusalsPerRange = 0;
 
+        // The one object whose ranges are refused, those of every object when empty
+        std::string refusedKey;
+
+        // How many of the next requests that store data are refused, parts of an upload or whole objects, and how many
+        // of those that complete an upload
+        int refusedPuts = 0;
+        int refusedCompletions = 0;
+
         // What such a refused read is answered with
         Aws::Http::HttpResponseCode refusalStatus = Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE;
         std::string refusalCode = "SlowDown";
@@ -129,7 +137,15 @@ namespace ut
 
             const std::string key = path.substr(std::min(path.size(), bucketPath.size() + 1));
 
-            if (method == HttpMethod::HTTP_PUT && query.empty()) {
+            if (method == HttpMethod::HTTP_PUT && refusedPuts > 0) {
+                // The SDK sent the body, and has to send all of it again
+                bodyOf(*request);
+                --refusedPuts;
+                fail(*response, HttpResponseCode::SERVICE_UNAVAILABLE, "SlowDown");
+            } else if (method == HttpMethod::HTTP_POST && query.count("uploadId") && refusedCompletions > 0) {
+                --refusedCompletions;
+                fail(*response, HttpResponseCode::SERVICE_UNAVAILABLE, "SlowDown");
+            } else if (method == HttpMethod::HTTP_PUT && query.empty()) {
                 add(key, bodyOf(*request), false);
                 response->SetResponseCode(HttpResponseCode::OK);
             } else if (method == HttpMethod::HTTP_PUT && query.count("uploadId")) {
@@ -316,7 +332,7 @@ namespace ut
             std::string body = newest.body;
             if (request.HasHeader("range")) {
                 const std::string range = request.GetHeaderValue("range").c_str(); // bytes=<first>-<last>
-                if (m_refusals[key + " " + range]++ < refusalsPerRange) {
+                if ((refusedKey.empty() || refusedKey == key) && m_refusals[key + " " + range]++ < refusalsPerRange) {
                     fail(response, refusalStatus, refusalCode);
                     return;
                 }

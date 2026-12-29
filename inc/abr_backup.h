@@ -149,6 +149,10 @@ namespace Abr
         // Whether the stored chunk of a data range matches its checksum, without a report
         virtual bool checkStored(uint32_t, const void *) { return false; }
 
+        // Whether the storage gives out nothing any more, after a read waited for it in vain. A chunk that cannot be
+        // read then says nothing about the backup.
+        virtual bool storageIsDown() { return false; }
+
         // Compares the size of the data file, and the checksum the storage took when it got the file, with the index.
         // One request serves a file of any size. With anything but MATCHES, reason says what was found.
         virtual DataFileCheck checkDataFile(std::string & /*reason*/) { return DataFileCheck::NOT_CHECKED; }

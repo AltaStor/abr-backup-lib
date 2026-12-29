@@ -25,7 +25,8 @@ namespace Abr
     // request or a damaged chunk costs its neighbours nothing, and what is wrong with the chunk is on std::cerr
     // when onRange hears of it. Other storage is read chunk by chunk, on the caller's thread.
     //
-    // Returns whether every chunk was checked.
+    // Returns whether every chunk was checked. The check also ends early, without a call for the chunk it came to, when
+    // the storage no longer gives out any data.
     //
     bool checkDataRanges(IRestore &backup, uint32_t threads, const std::function<bool()> &stopRequested,
                          const RangeChecked &onRange);
