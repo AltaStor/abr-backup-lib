@@ -197,9 +197,16 @@ struct Abr::ChainDecoder::State
     uint32_t run = 0;
     int64_t frontier = -1;
 
-    // Chunks the run has entered. In BlockCache mode the window ahead starts at one chunk and doubles with each, as
-    // a run of small reads inside one chunk is as often a small file as the start of a large one.
+    // New chunks the run has reached, each further than all before it. Small files that lie near each other make a run
+    // too, but it stays in one chunk or goes back and forth between a few, and so it reaches hardly any new ones.
+    // In BlockCache mode the window ahead starts with the second new chunk and doubles with each.
     uint32_t runChunks = 0;
+
+    // A run in BlockCache mode counts as one pass over a large file once its new chunks held twice the size of
+    // the largest chunk. Until then they are noted here, with their decoded size.
+    bool largeFile = false;
+    std::vector<uint32_t> passStart;
+    uint64_t passBytes = 0;
 
     std::mutex mutex;
     std::condition_variable loaded; // a chunk got ready or was given up, or the reads were cancelled
@@ -390,16 +397,48 @@ struct Abr::ChainDecoder::State
         scheduledEnd = 0;
     }
 
-    // A read away from the run: what was queued for it goes, and what was fetched ahead for it is the first to be
-    // evicted.
+    // A read away from the run: what was queued for it goes. What was fetched ahead stays as if it had been read, since
+    // a read of the file system's metadata often comes in between, and the run goes on after it.
     void breakRun()
     {
         frontier = -1;
         dropQueued();
         while (!ahead.empty()) {
             const uint32_t k = ahead.front();
-            place(k, entries[k], List::Lru, false);
+            place(k, entries[k], List::Lru, true);
         }
+    }
+
+    // Counts a new chunk of the run. Once the run turns out to pass over a large file, the chunks it began with
+    // are the first to be evicted as well.
+    void advanceRun(uint32_t k)
+    {
+        ++runChunks;
+        if (largeFile) {
+            return;
+        }
+        if (passBytes < 2ull * maxChunk) {
+            passStart.push_back(k);
+            passBytes += chunks[k].length;
+            return;
+        }
+
+        largeFile = true;
+        for (const uint32_t n : passStart) {
+            auto it = entries.find(n);
+            if (it != entries.end() && it->second.list == List::Lru) {
+                place(n, it->second, List::Lru, false);
+            }
+        }
+        passStart.clear();
+    }
+
+    void startRun()
+    {
+        runChunks = 0;
+        largeFile = false;
+        passStart.clear();
+        passBytes = 0;
     }
 
     // Queues the chunks that follow k in the plan for the threads, as many as the window and the budget take.
@@ -635,9 +674,9 @@ struct Abr::ChainDecoder::State
         stats.bytesRead += bytes;
     }
 
-    // The decoded chunk k, from memory, from a thread that is fetching it, or loaded here. With sequential, the read
-    // is part of a run; with again, the read before it read the same chunk.
-    std::shared_ptr<const std::vector<uint8_t>> acquire(uint32_t k, bool sequential, bool again)
+    // The decoded chunk k, from memory, from a thread that is fetching it, or loaded here. With passing, the read is
+    // part of a pass over a large file; with again, the read before it read the same chunk.
+    std::shared_ptr<const std::vector<uint8_t>> acquire(uint32_t k, bool passing, bool again)
     {
         std::unique_lock<std::mutex> lock(mutex);
         bool waited = false;
@@ -673,9 +712,9 @@ struct Abr::ChainDecoder::State
                 Entry& entry = entries[k];
                 entry.status = Status::Ready;
                 entry.data = data;
-                // A chunk a sequential run reads goes in cold, so that a large file read once does not push out what
-                // random reads keep coming back to.
-                place(k, entry, List::Lru, !sequential);
+                // A chunk of a large file goes in cold, so that a file read once does not push out what random reads
+                // keep coming back to.
+                place(k, entry, List::Lru, !passing);
                 ++stats.chunkLoads;
                 stats.bytesDecoded += chunks[k].length;
                 return data;
@@ -693,10 +732,10 @@ struct Abr::ChainDecoder::State
 
             ++stats.hits;
             entry.unread = false;
-            if (sequential || entry.list == List::Ahead) {
-                // Read by a run, or fetched ahead for one: read once, it is the first to go.
+            if (passing) {
+                // Part of a large file: read once, it is the first to go.
                 place(k, entry, List::Lru, false);
-            } else if (!again) {
+            } else if (!again || entry.list == List::Ahead) {
                 place(k, entry, List::Lru, true);
             }
             return entry.data;
@@ -883,7 +922,7 @@ bool Abr::ChainDecoder::read(uint64_t offset, uint32_t length, void* pBuf)
             s.breakRun();
         }
         if (s.run == 0) {
-            s.runChunks = 0;
+            s.startRun();
         }
         sequential = !readAhead && s.run >= 2;
     }
@@ -910,24 +949,27 @@ bool Abr::ChainDecoder::read(uint64_t offset, uint32_t length, void* pBuf)
 
         // The caller has moved on to chunk k, so the chunk it read before no longer needs to stay.
         bool again = false;
+        bool passing = false;
         {
             std::lock_guard<std::mutex> lock(s.mutex);
             again = (s.current == static_cast<int64_t>(k));
             s.current = k;
-            if (!again) {
-                ++s.runChunks;
+            if (!readAhead && static_cast<int64_t>(k) > s.frontier) {
+                s.advanceRun(k);
             }
+            passing = sequential && s.largeFile;
 
             uint32_t window = s.depth;
             if (!readAhead) {
-                window = sequential ? std::min<uint32_t>(s.depth, 1u << std::min<uint32_t>(s.runChunks - 1, 16)) : 0;
+                window = (sequential && s.runChunks > 1)
+                    ? std::min<uint32_t>(s.depth, 1u << std::min<uint32_t>(s.runChunks - 2, 16)) : 0;
             }
 
             s.frontier = std::max<int64_t>(s.frontier, k);
             s.schedule(static_cast<uint32_t>(s.frontier), window, i);
         }
 
-        auto data = s.acquire(k, sequential, again);
+        auto data = s.acquire(k, passing, again);
         if (!data) {
             return false;
         }

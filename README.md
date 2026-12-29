@@ -107,7 +107,7 @@ read as one disk through [inc/abr_chain.h](inc/abr_chain.h):
     once read.
   - `BlockCache`, for random access such as file-level restore: decoded
     chunks are kept by least recent use, bounded in bytes and in chunks, and
-    fetched ahead only while reads follow each other.
+    fetched ahead only while reads move on from chunk to chunk.
 
   Neighbouring chunks are fetched with one read on S3, within the same bounds.
   When such a read fails, each of its chunks is read again on its own.

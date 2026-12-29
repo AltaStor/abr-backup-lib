@@ -451,21 +451,66 @@ namespace
         ASSERT_TRUE(openDecoder(decoder, blockCache(2, 64, 2)));
 
         std::vector<char> buf(0x1000);
-        for (uint32_t c : {6u, 0u, 3u}) {
+        for (uint32_t c : {6u, 0u, 4u}) {
             ASSERT_TRUE(decoder.read(uint64_t(c) * kChunk, 0x1000, buf.data()));
         }
-        EXPECT_EQ(decoder.stats().prefetched, 0u);
 
-        // Three reads in a row from the start of the image make a run, which fetches one chunk ahead.
-        for (uint64_t offset = 0; offset < 3 * 0x1000; offset += 0x1000) {
+        // A run inside the first chunk may be a small file.
+        for (uint64_t offset = 0; offset < kChunk; offset += 0x1000) {
             ASSERT_TRUE(decoder.read(offset, 0x1000, buf.data()));
         }
-        EXPECT_TRUE(waitFor([&] { return decoder.stats().prefetched == 1; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_EQ(decoder.stats().prefetched, 0u);
 
-        // Entering the next chunk, the run fetches two ahead.
+        // Entering the second chunk, the run fetches one ahead, and entering the third one two.
         ASSERT_TRUE(decoder.read(kChunk, 0x1000, buf.data()));
+        EXPECT_TRUE(waitFor([&] { return decoder.stats().prefetched == 1; }));
+        ASSERT_TRUE(decoder.read(2 * kChunk, 0x1000, buf.data()));
         EXPECT_TRUE(waitFor([&] { return decoder.stats().prefetched == 3; }));
         EXPECT_EQ(decoder.stats().prefetchUnused, 0u);
+    }
+
+    TEST_F(ChainDecoderTest, GoingBackAndForthBetweenChunksKeepsThemDecoded)
+    {
+        writeChain();
+        recordLoads();
+
+        // Small files that lie on both sides of a chunk's end, read while the cache holds what earlier reads left.
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, blockCache(0, 2)));
+
+        std::vector<char> buf(0x1000);
+        for (uint64_t offset : {7ull * kChunk, 4ull * kChunk, 0x1000ull, 0x2000ull}) {
+            ASSERT_TRUE(decoder.read(offset, 0x1000, buf.data()));
+        }
+        for (int i = 0; i < 10; ++i) {
+            ASSERT_TRUE(decoder.read(kChunk - 0x1000, 0x1000, buf.data()));
+            ASSERT_TRUE(decoder.read(kChunk, 0x1000, buf.data()));
+        }
+
+        EXPECT_EQ(loadsOf(fullChunk(0)), 1);
+        EXPECT_EQ(loadsOf(fullChunk(1)), 1);
+    }
+
+    TEST_F(ChainDecoderTest, GoingBackAndForthBetweenChunksFetchesNoMoreAhead)
+    {
+        writeChain();
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, blockCache(2, 64, 8)));
+
+        std::vector<char> buf(0x1000);
+        for (uint64_t offset = 0; offset < kChunk; offset += 0x1000) {
+            ASSERT_TRUE(decoder.read(offset, 0x1000, buf.data()));
+        }
+        for (int i = 0; i < 10; ++i) {
+            ASSERT_TRUE(decoder.read(kChunk, 0x1000, buf.data()));
+            ASSERT_TRUE(decoder.read(kChunk - 0x1000, 0x1000, buf.data()));
+        }
+
+        // Only the second chunk was new to the run, so the window ahead is still one chunk.
+        EXPECT_TRUE(waitFor([&] { return decoder.stats().prefetched == 1; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_EQ(decoder.stats().prefetched, 1u);
     }
 
     TEST_F(ChainDecoderTest, AReadAwayFromARunDropsWhatWasQueuedForIt)
@@ -473,13 +518,13 @@ namespace
         writeChain();
         recordLoads();
 
-        // The one thread is held in the full backup's third chunk, so the incremental's after it stays queued.
+        // The one thread is held in the incremental's chunk, so the full backup's fourth after it stays queued.
         Gate gate;
         std::atomic<bool> holding{false};
-        const std::string third = fullChunk(2);
+        const std::string held = chunkKey("inc", kIncOffset);
         auto record = repo.beforeRead;
         repo.beforeRead = [&, record](const std::string &name, uint64_t offset, uint32_t length) {
-            if (name + "@" + std::to_string(offset) == third) {
+            if (name + "@" + std::to_string(offset) == held) {
                 holding = true;
                 gate.wait();
             }
@@ -489,9 +534,9 @@ namespace
         Abr::ChainDecoder decoder;
         ASSERT_TRUE(openDecoder(decoder, blockCache(1, 64, 3)));
 
-        // A run through the first chunk into the second, which fetches the two chunks after it.
+        // A run through two chunks into the third, which fetches the two chunks after it.
         std::vector<char> buf(0x1000);
-        for (uint64_t offset = 0; offset <= kChunk; offset += 0x1000) {
+        for (uint64_t offset = 0; offset <= 2 * kChunk; offset += 0x1000) {
             ASSERT_TRUE(decoder.read(offset, 0x1000, buf.data()));
         }
         ASSERT_TRUE(waitFor([&] { return holding.load(); }));
@@ -502,9 +547,32 @@ namespace
         gate.open();
         decoder.close();
 
-        EXPECT_EQ(loadsOf(fullChunk(2)), 1);
-        EXPECT_EQ(loadsOf(chunkKey("inc", kIncOffset)), 0);
+        EXPECT_EQ(loadsOf(held), 1);
         EXPECT_EQ(loadsOf(fullChunk(3)), 0);
+        EXPECT_EQ(loadsOf(fullChunk(4)), 0);
+    }
+
+    TEST_F(ChainDecoderTest, WhatWasFetchedAheadOutlivesAReadAwayFromTheRun)
+    {
+        writeChain();
+        recordLoads();
+
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(openDecoder(decoder, blockCache(2, 4, 1)));
+
+        // A random read, and a run into its second chunk, which fetches the third one.
+        std::vector<char> buf(0x1000);
+        ASSERT_TRUE(decoder.read(6 * kChunk, 0x1000, buf.data()));
+        for (uint64_t offset = 0; offset <= kChunk; offset += 0x1000) {
+            ASSERT_TRUE(decoder.read(offset, 0x1000, buf.data()));
+        }
+        ASSERT_TRUE(waitFor([&] { return decoder.stats().prefetched == 1; }));
+
+        // Two reads far away, with the cache full, and then the run goes on.
+        ASSERT_TRUE(decoder.read(7 * kChunk, 0x1000, buf.data()));
+        ASSERT_TRUE(decoder.read(4 * kChunk, 0x1000, buf.data()));
+        ASSERT_TRUE(decoder.read(2 * kChunk, 0x1000, buf.data()));
+        EXPECT_EQ(loadsOf(fullChunk(2)), 1);
     }
 
     TEST_F(ChainDecoderTest, ASequentialRunDoesNotPushOutWhatRandomReadsKeep)
@@ -754,14 +822,14 @@ namespace
         EXPECT_EQ(decoder.stats().prefetched, 0u);
         EXPECT_EQ(decoder.stats().storageReads, 3u);
 
-        // A run starts with one chunk ahead.
-        for (uint64_t offset = 0; offset < 3 * 0x1000; offset += 0x1000) {
+        // A run that enters its second chunk fetches one ahead.
+        for (uint64_t offset = 0; offset <= kChunk; offset += 0x1000) {
             ASSERT_TRUE(decoder.read(offset, 0x1000, buf.data()));
         }
         EXPECT_TRUE(waitFor([&] { return decoder.stats().prefetched == 1; }));
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         EXPECT_EQ(decoder.stats().prefetched, 1u);
-        EXPECT_EQ(loadsOf(readOf(1, 1)), 1);
+        EXPECT_EQ(loadsOf(readOf(2, 2)), 1);
     }
 
     TEST_F(MergedReadDecoderTest, CancelAndCloseEndAReadOfSeveralChunks)

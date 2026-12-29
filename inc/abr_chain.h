@@ -36,7 +36,7 @@ namespace Abr
         ReadAhead,
 
         // For random access, as file-level restore reads a disk.
-        // Decoded chunks are kept by least recent use, and fetched ahead only while reads follow each other.
+        // Decoded chunks are kept by least recent use, and fetched ahead only while reads move on from chunk to chunk.
         BlockCache,
     };
 
