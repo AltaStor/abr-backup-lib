@@ -4,6 +4,7 @@
 // AltaStor file backup implementation
 //
 
+#include <algorithm>
 #include <cerrno>
 #include <iostream>
 #include <fstream>
@@ -755,20 +756,171 @@ bool Abr::FileBackupManager::deleteBackup(const std::string &path, const std::st
 
 //////
 
-class WriteFileHandle : public std::ofstream
+namespace
 {
-public:
-    WriteFileHandle(const std::string &filename, const std::string &finalName)
-        : std::ofstream(filename, std::ios::out | std::ios::binary )
-        , m_filename(filename)
-        , m_finalName(finalName)
-    {}
+    // A file of a backup that is being written.
+    //
+    // Linux keeps what is written to a file in memory, and may send most of it to the storage only when the file is
+    // closed. On a slow share that takes minutes in which nothing seems to happen, and it cannot be interrupted.
+    // The file is therefore sent while it grows: no more than two steps of it are ever left to send.
+    class WriteFileHandle
+    {
+    public:
+        WriteFileHandle(const std::string &filename, const std::string &finalName)
+            : m_filename(filename)
+            , m_finalName(finalName)
+        {}
 
-    // Where the bytes go
-    std::string m_filename;
-    // The name the file takes when it is closed, for one that is written under a temporary name; empty otherwise
-    std::string m_finalName;
-};
+        ~WriteFileHandle()
+        {
+            std::string error;
+            close(error);
+        }
+
+        WriteFileHandle(const WriteFileHandle &) = delete;
+        WriteFileHandle &operator=(const WriteFileHandle &) = delete;
+
+        bool open(std::string &error);
+
+        // After a failed write the file is of no use, and every further call fails
+        bool write(const char *pData, uint64_t length, std::string &error);
+
+        bool close(std::string &error);
+
+        // Where the bytes go
+        const std::string m_filename;
+        // The name the file takes when it is closed, for one that is written under a temporary name; empty otherwise
+        const std::string m_finalName;
+
+    private:
+        bool m_failed = false;
+#ifdef _WIN32
+        std::ofstream m_stream;
+#else
+        bool sendWritten(std::string &error);
+
+        static constexpr uint64_t SEND_STEP = 32ull << 20;
+
+        int m_fd = -1;
+        bool m_sendAhead = true;
+        uint64_t m_written = 0;
+        uint64_t m_sending = 0; // Up to here the kernel was told to send the file
+        uint64_t m_sent = 0;    // Up to here it was waited for
+#endif
+    };
+
+#ifdef _WIN32
+    bool WriteFileHandle::open(std::string &error)
+    {
+        errno = 0;
+        m_stream.open(m_filename, std::ios::out | std::ios::binary);
+        error = errnoText(errno);
+        return m_stream.is_open();
+    }
+
+    bool WriteFileHandle::write(const char *pData, uint64_t length, std::string &error)
+    {
+        if (m_failed) {
+            return false;
+        }
+        // The stream may also fail here on data an earlier call left in its buffer
+        errno = 0;
+        m_failed = !m_stream.write(pData, static_cast<std::streamsize>(length));
+        error = errnoText(errno);
+        return !m_failed;
+    }
+
+    bool WriteFileHandle::close(std::string &error)
+    {
+        if (m_stream.is_open()) {
+            errno = 0;
+            m_stream.close();
+            m_failed = m_failed || m_stream.fail();
+            error = errnoText(errno);
+        }
+        return !m_failed;
+    }
+#else
+    bool WriteFileHandle::open(std::string &error)
+    {
+        m_fd = ::open(m_filename.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
+        error = errnoText(errno);
+        return m_fd >= 0;
+    }
+
+    bool WriteFileHandle::write(const char *pData, uint64_t length, std::string &error)
+    {
+        while (!m_failed && length > 0) {
+            const ssize_t written = ::write(m_fd, pData, static_cast<size_t>(std::min<uint64_t>(length, SEND_STEP)));
+            if (written < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                error = errnoText(errno);
+                m_failed = true;
+                break;
+            }
+            pData += written;
+            length -= static_cast<uint64_t>(written);
+            m_written += static_cast<uint64_t>(written);
+            m_failed = !sendWritten(error);
+        }
+        return !m_failed;
+    }
+
+    // Has the kernel send what is new, once that is a step, and waits for the step before it.
+    // A share that refused data says so here, and only once, so the error must not be passed over.
+    bool WriteFileHandle::sendWritten(std::string &error)
+    {
+#ifdef __linux__
+        if (!m_sendAhead || m_written - m_sending < SEND_STEP) {
+            return true;
+        }
+        const bool waited = m_sending == m_sent ||
+            ::sync_file_range(m_fd, static_cast<off64_t>(m_sent), static_cast<off64_t>(m_sending - m_sent),
+                              SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) == 0;
+        if (waited && ::sync_file_range(m_fd, static_cast<off64_t>(m_sending),
+                                        static_cast<off64_t>(m_written - m_sending), SYNC_FILE_RANGE_WRITE) == 0) {
+            m_sent = m_sending;
+            m_sending = m_written;
+            return true;
+        }
+        switch (errno) {
+        case EINTR:
+            return true;
+        case EINVAL:
+        case ENOSYS:
+        case EPERM:
+        case ESPIPE:
+            // Not offered here, for example in a container: closing the file sends it all
+            m_sendAhead = false;
+            return true;
+        default:
+            error = errnoText(errno);
+            return false;
+        }
+#else
+        (void)error;
+        return true;
+#endif
+    }
+
+    // Closing writes back what the kernel still holds for the file. On a network share that write can fail after
+    // every write() succeeded, and only the close reports it, so a failed close loses data.
+    bool WriteFileHandle::close(std::string &error)
+    {
+        if (m_fd >= 0) {
+            const int fd = m_fd;
+            m_fd = -1;
+            if (::close(fd) != 0) {
+                error = errnoText(errno);
+                m_failed = true;
+            }
+        }
+        return !m_failed;
+    }
+#endif
+}
 
 Handle Abr::FileBackup::createFile(const std::string &fullName, bool partialWrite)
 {
@@ -811,51 +963,42 @@ Handle Abr::FileBackup::createFile(const std::string &fullName, bool partialWrit
         m_inPlace[path] = false;
     }
 
-    errno = 0;
-    WriteFileHandle *pFile = new WriteFileHandle(writtenPath, partialWrite ? std::string() : path);
+    std::string openError;
+    auto pFile = std::make_unique<WriteFileHandle>(writtenPath, partialWrite ? std::string() : path);
 
-    if (!pFile || pFile->fail()) {
-        std::cerr << "Error: failed to create file '" << writtenPath << "': " << errnoText(errno) << std::endl;
-        if (pFile) {
-            delete pFile;
-        }
+    if (!pFile->open(openError)) {
+        std::cerr << "Error: failed to create file '" << writtenPath << "': " << openError << std::endl;
         if (!partialWrite) {
             removeRepositoryFile(writtenPath);
         }
         return nullptr;
     }
 
-    // ofstream creates the file with 0666 & ~umask, tighten it to the backup mode
+    // The file is created with a mode the umask may have changed, set it to the backup mode
     std::filesystem::permissions(writtenPath, BACKUP_FILE_PERMS, std::filesystem::perm_options::replace, ec);
     if (ec) {
         std::cerr << "Failed to set " << permsToOctal(BACKUP_FILE_PERMS) << " permissions on '"
                   << writtenPath << "': " << ec.message() << std::endl;
-        pFile->close();
-        delete pFile;
+        pFile.reset();
         std::error_code removeEc;
         std::filesystem::remove(writtenPath, removeEc);
         return nullptr;
     }
 
-    return pFile;
+    return pFile.release();
 }
 
 bool Abr::FileBackup::writeFile(Handle hFile, void *pDataBuf, uint64_t dataLength)
 {
     WriteFileHandle *pFile = static_cast<WriteFileHandle*>(hFile);
 
-    if (pFile->fail()) {
-        return false;
-    }
-
-    // A failed write leaves the stream without a position, so its state tells, and errno why. The stream may also
-    // fail here on data an earlier call left in its buffer.
-    errno = 0;
-    pFile->write(static_cast<const char *>(pDataBuf), static_cast<std::streamsize>(dataLength));
-
-    if (!*pFile) {
-        std::cerr << "Error: writing " << dataLength << " bytes to '" << pFile->m_filename << "' failed: "
-                  << errnoText(errno) << std::endl;
+    std::string error;
+    if (!pFile->write(static_cast<const char *>(pDataBuf), dataLength, error)) {
+        // Only the first write that fails knows why
+        if (!error.empty()) {
+            std::cerr << "Error: writing " << dataLength << " bytes to '" << pFile->m_filename << "' failed: " << error
+                      << std::endl;
+        }
         return false;
     }
 
@@ -864,22 +1007,16 @@ bool Abr::FileBackup::writeFile(Handle hFile, void *pDataBuf, uint64_t dataLengt
 
 bool Abr::FileBackup::closeFile(Handle hFile, bool bDelete)
 {
-    WriteFileHandle *pFile = static_cast<WriteFileHandle*>(hFile);
+    const std::unique_ptr<WriteFileHandle> pFile(static_cast<WriteFileHandle *>(hFile));
 
     if (!pFile) {
         return true;
     }
 
-    // Closing writes back what the kernel still holds for the file. On a network share that write can fail after
-    // every write() succeeded, and only the close reports it, so a failed close loses data.
-    pFile->close();
-    const bool closed = !pFile->fail();
-    const int closeError = errno;
-
-    const std::string filePath = pFile->m_filename;
-    const std::string finalPath = pFile->m_finalName;
-
-    delete pFile;
+    std::string error;
+    const bool closed = pFile->close(error);
+    const std::string &filePath = pFile->m_filename;
+    const std::string &finalPath = pFile->m_finalName;
 
     // Report a failed delete: the caller is discarding a partial backup and has to
     // know that something of it is still in the repository.
@@ -889,12 +1026,11 @@ bool Abr::FileBackup::closeFile(Handle hFile, bool bDelete)
 
     // The caller takes a closed file for written, so it is flushed to stable storage here.
     // A file under a temporary name gets its own name only after that, so the name never stands for a part of it.
-    std::string error;
     bool ok = closed;
 
     if (!closed) {
-        std::cerr << "Error: writing '" << filePath << "' failed when it was closed: " << errnoText(closeError)
-                  << std::endl;
+        std::cerr << "Error: writing '" << filePath << "' failed when it was closed"
+                  << (error.empty() ? "" : ": " + error) << std::endl;
     } else if (!flushFile(filePath, error)) {
         std::cerr << "Error: flushing '" << filePath << "' to stable storage failed: " << error << std::endl;
         ok = false;

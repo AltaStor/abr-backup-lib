@@ -30,6 +30,7 @@
 #include "test_support.h"
 
 #ifdef __linux__
+#include <fcntl.h>
 #include <sys/syscall.h>
 
 namespace
@@ -39,6 +40,30 @@ namespace
 
     // The name of the file or folder whose flush fails, when a test set one
     std::string failingFlush;
+
+    // What the kernel is asked to send of a file that is being written, while a test asks for it
+    struct SentRange {
+        off64_t from;
+        off64_t to;
+        bool waited;
+    };
+    std::vector<SentRange> *sentRanges = nullptr;
+
+    // The error that sending fails with, when a test set one
+    int failingSend = 0;
+}
+
+// Takes the place of the C library's sync_file_range in the whole test program, as fsync below does.
+extern "C" int sync_file_range(int fd, off64_t offset, off64_t length, unsigned int flags)
+{
+    if (sentRanges) {
+        sentRanges->push_back({ offset, offset + length, (flags & SYNC_FILE_RANGE_WAIT_AFTER) != 0 });
+    }
+    if (failingSend != 0) {
+        errno = failingSend;
+        return -1;
+    }
+    return static_cast<int>(::syscall(SYS_sync_file_range, fd, offset, length, flags));
 }
 
 // Takes the place of the C library's fsync in the whole test program.
@@ -114,6 +139,28 @@ namespace
             ASSERT_TRUE(backup->saveDataRange(bytes.data(), static_cast<uint32_t>(bytes.size()), 0));
             ASSERT_TRUE(backup->finalizeBackup());
         }
+
+#ifdef __linux__
+        // Writes a backup of `megabytes` of data that does not compress, and tells whether every part was taken
+        // and the backup was finalized.
+        bool writeLargeBackup(const std::shared_ptr<Abr::FileBackupManager> &manager, uint64_t megabytes)
+        {
+            Abr::BackupInfo info = defaultInfo();
+            info.sectors = (megabytes << 20) / info.sectorSize;
+
+            std::shared_ptr<Abr::IBackup> backup;
+            if (!manager->createBackup(kPath, kName, info, backup)) {
+                return false;
+            }
+            auto block = ut::randomBuffer(1 << 20, 1);
+            for (uint64_t done = 0; done < megabytes; ++done) {
+                if (!backup->saveDataRange(block.data(), static_cast<uint32_t>(block.size()), done << 20)) {
+                    return false;
+                }
+            }
+            return backup->finalizeBackup();
+        }
+#endif
 
         ut::TempDir tempDir;
     };
@@ -755,6 +802,66 @@ namespace
         // The data first, then the index while it has its temporary name, then the folder that got the index's name
         EXPECT_EQ(flushed, (std::vector<std::string>{ kName + Abr::DATA_FILE_EXT,
                                                       kName + Abr::INDEX_FILE_EXT + ".tmp", kPath }));
+    }
+
+    TEST_F(FileBackupManagerTest, ALargeBackupIsSentToItsStorageWhileItIsWritten)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::vector<SentRange> ranges;
+        sentRanges = &ranges;
+        const bool written = writeLargeBackup(manager, 110);
+        sentRanges = nullptr;
+
+        ASSERT_TRUE(written);
+
+        // Steps of about 32 MiB: each is sent when it is written, and waited for before the one after it is sent
+        std::vector<SentRange> sent, waited;
+        for (const SentRange &range : ranges) {
+            (range.waited ? waited : sent).push_back(range);
+        }
+        ASSERT_EQ(sent.size(), 3u);
+        ASSERT_EQ(waited.size(), 2u);
+        for (size_t i = 0; i < sent.size(); ++i) {
+            EXPECT_EQ(sent[i].from, i ? sent[i - 1].to : 0);
+            EXPECT_NEAR(double(sent[i].to - sent[i].from), double(32 << 20), double(4 << 20));
+        }
+        for (size_t i = 0; i < waited.size(); ++i) {
+            EXPECT_EQ(waited[i].from, sent[i].from);
+            EXPECT_EQ(waited[i].to, sent[i].to);
+        }
+    }
+
+    TEST_F(FileBackupManagerTest, AStorageThatRefusesDataEndsTheBackupWithTheReason)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        ut::CerrCapture cerr;
+        failingSend = ENOSPC;
+        const bool written = writeLargeBackup(manager, 40);
+        failingSend = 0;
+
+        EXPECT_FALSE(written);
+        EXPECT_TRUE(cerr.contains("failed: No space left on device")) << cerr.text();
+        EXPECT_TRUE(fs::is_empty(tempDir.path() / kPath));
+    }
+
+    TEST_F(FileBackupManagerTest, ASystemThatCannotSendAheadStillWritesTheBackup)
+    {
+        auto manager = openManager();
+        ASSERT_NE(manager, nullptr);
+
+        std::vector<SentRange> ranges;
+        sentRanges = &ranges;
+        failingSend = ENOSYS;
+        const bool written = writeLargeBackup(manager, 110);
+        failingSend = 0;
+        sentRanges = nullptr;
+
+        EXPECT_TRUE(written);
+        EXPECT_EQ(ranges.size(), 1u) << "it is asked once, and not again for each step";
     }
 
     TEST_F(FileBackupManagerTest, ABackupThatCannotBeFlushedIsNotKept)
