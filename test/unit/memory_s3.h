@@ -67,6 +67,9 @@ namespace ut
         Aws::Http::HttpResponseCode refusalStatus = Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE;
         std::string refusalCode = "SlowDown";
 
+        // The page of a proxy that answers every HEAD and GET request with it, as one that wants a sign-in first
+        std::string pageForAll;
+
         // Sends this many bytes less than a read asked for
         size_t missingBytes = 0;
 
@@ -172,6 +175,8 @@ namespace ut
                 fail(*response, HttpResponseCode::SERVICE_UNAVAILABLE, "SlowDown");
             } else if (readsDenied && (method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD)) {
                 fail(*response, HttpResponseCode::FORBIDDEN, "AccessDenied");
+            } else if (!pageForAll.empty() && (method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD)) {
+                answerWithPage(*request, *response);
             } else if (method == HttpMethod::HTTP_GET && query.count("retention")) {
                 fail(*response, HttpResponseCode::NOT_FOUND, "NoSuchObjectLockConfiguration");
             } else if ((method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD) && query.empty()) {
@@ -318,6 +323,15 @@ namespace ut
                 return "";
             }
             return { std::istreambuf_iterator<char>(*request.GetContentBody()), std::istreambuf_iterator<char>() };
+        }
+
+        void answerWithPage(const Request &request, Response &response) const
+        {
+            response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+            response.AddHeader("content-length", std::to_string(pageForAll.size()).c_str());
+            if (request.GetMethod() == Aws::Http::HttpMethod::HTTP_GET) {
+                writeBody(response, pageForAll);
+            }
         }
 
         void get(const std::string &key, const Request &request, Response &response)

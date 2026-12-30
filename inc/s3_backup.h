@@ -149,6 +149,8 @@ namespace Abr
 
         bool readBackupInfo(const std::string &path, const std::string &name, BackupInfo &info) override;
 
+        bool readIndexDigest(const std::string &path, const std::string &name, std::string &digest) override;
+
         bool updateRetention(const std::string &path, const std::string &name,
                      ImmutabilityMode mode, int days) override;
 

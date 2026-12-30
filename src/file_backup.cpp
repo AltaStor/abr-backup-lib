@@ -528,6 +528,11 @@ bool Abr::FileBackupManager::readBackupInfo(const std::string &path, const std::
     return true;
 }
 
+bool Abr::FileBackupManager::readIndexDigest(const std::string &path, const std::string &name, std::string &digest)
+{
+    return FileRestore(shared_from_this()).readIndexDigest(path, name, digest);
+}
+
 bool Abr::FileBackupManager::loadMetaData(const std::string &path, const std::string &name, std::ostream &metaData)
 {
     std::string filePath = getFolder() + "/" + (!path.empty() ? path + "/" : "") + name + Abr::META_FILE_EXT;

@@ -269,6 +269,13 @@ namespace Abr
             return pRestore->close();
         }
 
+        // The SHA-256 of a stored index as it is, also of one that is damaged and that no backup can be opened from.
+        // False when the storage does not give out the whole file, so a digest is never the sign of a failed read.
+        virtual bool readIndexDigest(const std::string &, const std::string &, std::string &)
+        {
+            return false;
+        }
+
         // Tells whether a metadata blob is stored under the name
         virtual MetaDataPresence metaDataPresence(const std::string &, const std::string &)
         {

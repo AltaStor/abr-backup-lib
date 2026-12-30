@@ -155,6 +155,9 @@ namespace Abr
         // the object serves no other call.
         bool readInfo(const std::string &path, const std::string &name);
 
+        // Takes the digest of an index file without a look at what it holds
+        bool readIndexDigest(const std::string &path, const std::string &name, std::string &digest);
+
         const BackupInfo& getInfo() override {
             return m_info;
         }

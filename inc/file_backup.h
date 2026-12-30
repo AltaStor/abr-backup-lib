@@ -37,6 +37,8 @@ namespace Abr
         MetaDataPresence metaDataPresence(const std::string &path, const std::string &name) override;
 
         bool readBackupInfo(const std::string &path, const std::string &name, BackupInfo &info) override;
+
+        bool readIndexDigest(const std::string &path, const std::string &name, std::string &digest) override;
     };
 
 }

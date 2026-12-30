@@ -728,6 +728,57 @@ namespace
         EXPECT_EQ(restore->getInfo().indexDigest, "");
     }
 
+    TEST_F(RestoreCoreTest, TheDigestOfAnIndexIsReadWhateverItHolds)
+    {
+        buildDefaultBackup();
+        const std::string intact = indexSha256();
+        std::string digest;
+        ASSERT_TRUE(newRestore()->readIndexDigest(kPath, kName, digest));
+        EXPECT_EQ(digest, intact);
+
+        const auto index = *repo.find(ut::indexName(kPath, kName));
+        const auto refused = [&](const std::string &what) {
+            SCOPED_TRACE(what);
+            ut::CerrCapture cerr;
+            EXPECT_FALSE(newRestore()->open(kPath, kName));
+            EXPECT_TRUE(newRestore()->readIndexDigest(kPath, kName, digest));
+            EXPECT_EQ(digest, indexSha256());
+            EXPECT_NE(digest, intact);
+            *repo.find(ut::indexName(kPath, kName)) = index;
+        };
+
+        rewriteRecord(0, [](Abr::IndexRecord &record) { record.orig_length = 0; });
+        refused("a record without a length");
+        repo.find(ut::indexName(kPath, kName))->front() ^= 1;
+        refused("another signature");
+        repo.find(ut::indexName(kPath, kName))->back() ^= 1;
+        refused("a checksum that is wrong");
+        repo.find(ut::indexName(kPath, kName))->resize(100);
+        refused("a part of the header");
+        repo.find(ut::indexName(kPath, kName))->clear();
+        refused("an empty file");
+        EXPECT_EQ(repo.openHandles, 0);
+    }
+
+    TEST_F(RestoreCoreTest, AnIndexThatIsNotReadToItsEndHasNoDigest)
+    {
+        buildDefaultBackup();
+        ut::CerrCapture cerr;
+        std::string digest = "as before";
+
+        repo.beforeRead = [](const std::string &, uint64_t, uint32_t) { return false; };
+        EXPECT_FALSE(newRestore()->readIndexDigest(kPath, kName, digest));
+        repo.beforeRead = nullptr;
+
+        repo.stateUnknown = true;
+        EXPECT_FALSE(newRestore()->readIndexDigest(kPath, kName, digest));
+        repo.stateUnknown = false;
+
+        EXPECT_FALSE(newRestore()->readIndexDigest(kPath, "no-such-backup", digest));
+        EXPECT_EQ(digest, "as before");
+        EXPECT_EQ(repo.openHandles, 0);
+    }
+
     TEST_F(RestoreCoreTest, OnlyTheDigestTellsRecordsThatChangedPlaces)
     {
         buildDefaultBackup();

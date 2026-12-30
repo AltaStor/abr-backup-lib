@@ -944,6 +944,28 @@ bool Abr::S3BackupManager::readBackupInfo(const std::string &path, const std::st
     return true;
 }
 
+bool Abr::S3BackupManager::readIndexDigest(const std::string &path, const std::string &name, std::string &digest)
+{
+    std::string found;
+    if (!S3Restore(shared_from_this()).readIndexDigest(path, name, found)) {
+        return false;
+    }
+
+    // A proxy may answer every request with a page of its own, whose digest says nothing about the index.
+    // It gives itself away by having an object that nobody stored.
+    Aws::S3::Model::HeadObjectRequest request;
+    request.SetBucket(getFolder());
+    request.SetKey(join_backup_path(path, name) + Abr::INDEX_FILE_EXT + ".no-such-object");
+    if (m_s3_client->HeadObject(request).IsSuccess()) {
+        std::cerr << "The storage has every object it is asked for, so what it gave out as the index is not one"
+                  << std::endl;
+        return false;
+    }
+
+    digest = found;
+    return true;
+}
+
 bool Abr::S3BackupManager::loadMetaData(const std::string &path, const std::string &name, std::ostream &metaData)
 {
     // The same key deleteBackup() and the retention of a backup use, also at the top of the bucket

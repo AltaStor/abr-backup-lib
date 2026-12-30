@@ -1014,6 +1014,35 @@ bool Abr::RestoreCore::readInfo(const std::string &path, const std::string &name
     return read;
 }
 
+bool Abr::RestoreCore::readIndexDigest(const std::string &path, const std::string &name, std::string &digest)
+{
+    Handle hIndexFile = openFile(join_backup_path(path, name) + Abr::INDEX_FILE_EXT);
+    if (!hIndexFile) {
+        return false;
+    }
+
+    // The size comes from the storage, since the header may be what is damaged
+    StoredFileState state;
+    std::string error;
+    bool read = fileState(hIndexFile, state, error) && state.exists;
+
+    Sha256 sha256;
+    std::vector<char> piece(static_cast<size_t>(std::min<uint64_t>(state.size, 4 * 1024 * 1024)));
+    for (uint64_t offset = 0; read && offset < state.size;) {
+        const auto length = static_cast<uint32_t>(std::min<uint64_t>(piece.size(), state.size - offset));
+        read = readFile(hIndexFile, piece.data(), offset, length, error, nullptr);
+        sha256.update(piece.data(), length);
+        offset += length;
+    }
+
+    closeFile(hIndexFile);
+    if (!read) {
+        std::cerr << "Failed to read the index for its digest: " << error << std::endl;
+        return false;
+    }
+    return sha256.finish(digest);
+}
+
 bool Abr::RestoreCore::readRecords(Handle hIndexFile, const std::string &indexPath,
                                    const Abr::IndexHeader &indexHeader)
 {

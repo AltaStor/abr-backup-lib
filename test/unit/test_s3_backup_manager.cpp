@@ -529,6 +529,43 @@ namespace
         EXPECT_FALSE(isStored("disk"));
     }
 
+    TEST_F(S3ChecksumTest, TheDigestOfADamagedIndexIsRead)
+    {
+        ASSERT_NO_FATAL_FAILURE(writeLargeBackup("disk", 1));
+        std::shared_ptr<Abr::IRestore> restore;
+        ASSERT_TRUE(manager->openBackup(kPath, "disk", restore));
+        const std::string intact = restore->getInfo().indexDigest;
+        restore->close();
+
+        std::string digest;
+        EXPECT_TRUE(manager->readIndexDigest(kPath, "disk", digest));
+        EXPECT_EQ(digest, intact);
+
+        ut::CerrCapture cerr;
+        storage->replace(kPath + "/disk" + Abr::INDEX_FILE_EXT, dataKey("disk"));
+        EXPECT_FALSE(manager->openBackup(kPath, "disk", restore));
+        EXPECT_TRUE(manager->readIndexDigest(kPath, "disk", digest));
+        EXPECT_EQ(digest.size(), 64u);
+        EXPECT_NE(digest, intact);
+    }
+
+    TEST_F(S3ChecksumTest, StorageThatDoesNotGiveOutTheIndexGivesNoDigest)
+    {
+        ASSERT_NO_FATAL_FAILURE(writeLargeBackup("disk", 1));
+        ut::CerrCapture cerr;
+        std::string digest;
+        EXPECT_FALSE(manager->readIndexDigest(kPath, "no-such-backup", digest));
+
+        storage->readsDenied = true;
+        EXPECT_FALSE(manager->readIndexDigest(kPath, "disk", digest));
+        storage->readsDenied = false;
+
+        storage->pageForAll = "<html><body>Please sign in</body></html>";
+        EXPECT_FALSE(manager->readIndexDigest(kPath, "disk", digest));
+        EXPECT_TRUE(cerr.contains("has every object it is asked for")) << cerr.text();
+        EXPECT_EQ(digest, "");
+    }
+
     TEST_F(S3ChecksumTest, AMissingDataObjectIsFound)
     {
         ASSERT_NO_FATAL_FAILURE(writeLargeBackup("disk", 1));

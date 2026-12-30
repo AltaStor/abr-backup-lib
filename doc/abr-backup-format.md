@@ -289,6 +289,7 @@ The index holds the CRC32C of every chunk, so the digest of the index stands for
 
 The library calculates it when a backup is finalized and when one is opened, and reports it as
 `BackupInfo::indexDigest`.
+`IBackupManager::readIndexDigest` gives it for any stored index, also a damaged one that no backup can be opened from.
 It is not stored in the backup.
 A caller records it with the job, and has a later restore, copy or check compare it.
 A CRC32C is no protection against someone who makes data to fit it, so in a backup without encryption the digest does
