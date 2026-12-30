@@ -1053,6 +1053,16 @@ bool Abr::RestoreCore::readRecords(Handle hIndexFile, const std::string &indexPa
     // It is a valid backup with an empty data file, and its header has no checksum of the records to check.
     m_numIndexRecords = indexHeader.index_count;
     if (m_numIndexRecords) {
+        // A changed header can claim records of up to 128 GiB, and memory is taken for all of them at once.
+        // So the end of the last one is read first, where the records take more than one piece.
+        char last;
+        const uint64_t end = indexHeader.index_offset + Abr::indexRecordsSize(m_numIndexRecords);
+        if (m_numIndexRecords > m_recordsPerRead && !readOrReport(hIndexFile, &last, end - 1, sizeof(last))) {
+            std::cerr << "Error: the last of " << m_numIndexRecords << " index records in file " << indexPath
+                      << " cannot be read" << std::endl;
+            return false;
+        }
+
         m_pIndexRecords = new (std::nothrow) Abr::IndexRecord[m_numIndexRecords];
         if (!m_pIndexRecords) {
             std::cerr << "Memory alloc error!\n";

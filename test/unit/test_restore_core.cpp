@@ -714,10 +714,58 @@ namespace
         repo.find(indexFile())->pop_back();
 
         ut::CerrCapture cerr;
+        EXPECT_FALSE(newRestore()->open(kPath, kName));
+        EXPECT_TRUE(cerr.contains("Failed to read index records from file " + indexFile())) << cerr.text();
+
         auto restore = newRestore();
         restore->setRecordsPerRead(1);
         EXPECT_FALSE(restore->open(kPath, kName));
-        EXPECT_TRUE(cerr.contains("Failed to read index records")) << cerr.text();
+        EXPECT_TRUE(cerr.contains("the last of 2 index records in file " + indexFile() + " cannot be read"))
+            << cerr.text();
+        EXPECT_EQ(repo.openHandles, 0);
+    }
+
+    TEST_F(RestoreCoreTest, MoreRecordsThanTheIndexHoldsAreRefusedBeforeTheyTakeMemory)
+    {
+        buildDefaultBackup();
+
+        // One more than a piece has, a number whose size is that of one record in 32 bits, and the most there can be,
+        // which take 64 MiB, 4 GiB and 128 GiB
+        for (const uint32_t count : { 0x200001u, 0x8000001u, UINT32_MAX }) {
+            SCOPED_TRACE(count);
+            patchHeader<uint32_t>(offsetof(Abr::IndexHeader, index_count), count);
+            resealHeader();
+
+            std::vector<std::pair<uint64_t, uint32_t>> reads;
+            repo.beforeRead = [&](const std::string &, uint64_t offset, uint32_t length) {
+                reads.emplace_back(offset, length);
+                return true;
+            };
+
+            ut::CerrCapture cerr;
+            auto restore = newRestore();
+            EXPECT_FALSE(restore->open(kPath, kName));
+            EXPECT_TRUE(cerr.contains("the last of " + std::to_string(count) + " index records in file " + indexFile()))
+                << cerr.text();
+            EXPECT_EQ(restore->indexRecords(), nullptr);
+            EXPECT_EQ(repo.openHandles, 0);
+
+            // The header and the end of the last record, and none of the records
+            const uint64_t end = Abr::INDEX_FILE_HEADER_SIZE + uint64_t(count) * Abr::INDEX_FILE_RECORD_SIZE;
+            ASSERT_EQ(reads.size(), 2u);
+            EXPECT_EQ(reads[1], std::make_pair(end - 1, uint32_t(1)));
+        }
+    }
+
+    TEST_F(RestoreCoreTest, AnIndexOfOnePieceTakesOneRead)
+    {
+        buildDefaultBackup();
+        const int before = repo.reads;
+        auto restore = newRestore();
+        restore->setRecordsPerRead(2);
+        ASSERT_TRUE(restore->open(kPath, kName));
+        EXPECT_EQ(repo.reads - before, 2) << "the header and the records";
+        restore->close();
     }
 
     TEST_F(RestoreCoreTest, TheHeaderAloneGivesNoDigest)

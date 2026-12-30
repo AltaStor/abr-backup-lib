@@ -98,6 +98,12 @@ namespace ut
             m_objects.at(key).back() = m_objects.at(by).back();
         }
 
+        // The body of an object, for a test that changes what is stored
+        std::string &body(const std::string &key)
+        {
+            return m_objects.at(key).back().body;
+        }
+
         // Puts the newest version of an object under Object Lock, so that it cannot be deleted
         void hold(const std::string &key)
         {
@@ -353,6 +359,10 @@ namespace ut
                 if (!ignoresRanges) {
                     const size_t first = std::stoull(range.substr(range.find('=') + 1));
                     const size_t last = std::stoull(range.substr(range.find('-') + 1));
+                    if (first >= body.size()) {
+                        fail(response, Aws::Http::HttpResponseCode::REQUESTED_RANGE_NOT_SATISFIABLE, "InvalidRange");
+                        return;
+                    }
                     body = body.substr(first, last - first + 1);
                 }
                 body.resize(body.size() - std::min(body.size(), missingBytes));

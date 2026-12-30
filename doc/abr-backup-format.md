@@ -386,6 +386,8 @@ Readers report the retention found on the `.abri` object as the backup's retenti
    If the backup is encrypted, unwrap the DEK the way `key_wrap` says.
 3. Read `index_count × 32` bytes at `index_offset`, and check `index_crc32c` when there are records.
    The size takes 64 bits: from 134,217,728 records on it is 4 GiB and more.
+   Make sure that the file is long enough before taking memory for a large number of records: a changed header can
+   claim 128 GiB of them.
    Refuse the backup if any record has a `file_id` other than `0`, if the records break one of the rules under
    [IndexRecord](#indexrecord-32-bytes), or if they do not add up to `orig_data_size` and `stored_data_size`.
    Compare the [index digest](#index-digest) with the one that was recorded, where there is one.
