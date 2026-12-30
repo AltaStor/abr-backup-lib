@@ -529,13 +529,29 @@ namespace
         EXPECT_FALSE(isStored("disk"));
     }
 
-    TEST_F(S3ChecksumTest, AMissingDataObjectIsToldFromAWrongOne)
+    TEST_F(S3ChecksumTest, AMissingDataObjectIsFound)
+    {
+        ASSERT_NO_FATAL_FAILURE(writeLargeBackup("disk", 1));
+        ASSERT_TRUE(manager->deleteFile(dataKey("disk")));
+        EXPECT_EQ(check("disk"), Abr::DataFileCheck::DIFFERS);
+        EXPECT_EQ(m_reason, "the data file 'job/vm-01/disk.abrd' is missing");
+    }
+
+    TEST_F(S3ChecksumTest, AMissingObjectOfABackupWithoutDataIsNoDamage)
     {
         ASSERT_TRUE(writeBackup("empty"));
         EXPECT_EQ(check("empty"), Abr::DataFileCheck::MATCHES) << m_reason;
 
         ASSERT_TRUE(manager->deleteFile(dataKey("empty")));
-        EXPECT_EQ(check("empty"), Abr::DataFileCheck::FAILED);
-        EXPECT_EQ(m_reason, "the storage did not tell about 'job/vm-01/empty.abrd': there is no such object");
+        EXPECT_EQ(check("empty"), Abr::DataFileCheck::NOT_CHECKED);
+        EXPECT_EQ(m_reason, "the data file 'job/vm-01/empty.abrd' is missing, but the backup stored no data");
+    }
+
+    TEST_F(S3ChecksumTest, StorageThatDoesNotAnswerGivesNoVerdict)
+    {
+        ASSERT_NO_FATAL_FAILURE(writeLargeBackup("disk", 1));
+        storage->failingHeads[dataKey("disk")] = 100;
+        EXPECT_EQ(check("disk"), Abr::DataFileCheck::FAILED);
+        EXPECT_NE(m_reason.find("the storage did not tell about 'job/vm-01/disk.abrd'"), std::string::npos) << m_reason;
     }
 }

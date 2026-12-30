@@ -79,9 +79,9 @@ namespace Abr
 
     // What comparing the data file with the index found out, without a read of the file
     enum class DataFileCheck {
-        NOT_CHECKED, // the size is right, and the storage has no checksum of the whole file to compare
+        NOT_CHECKED, // nothing is wrong with what the storage tells, and it has no checksum of the whole file to compare
         MATCHES, // the storage was given the data that the index describes, which does not say it still holds it intact
-        DIFFERS, // the file is not the one that the index describes
+        DIFFERS, // the file is missing or is not the one that the index describes
         FAILED // the storage did not tell
     };
 

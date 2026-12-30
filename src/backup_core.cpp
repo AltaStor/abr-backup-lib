@@ -1507,6 +1507,16 @@ Abr::DataFileCheck Abr::RestoreCore::checkDataFile(std::string &reason)
         return DataFileCheck::FAILED;
     }
 
+    if (!state.exists) {
+        reason = "the data file '" + join_backup_path(m_path, m_name) + Abr::DATA_FILE_EXT + "' is missing";
+        if (size != 0) {
+            return DataFileCheck::DIFFERS;
+        }
+        // Nothing is lost, since a restore of such a backup does not read the file
+        reason += ", but the backup stored no data";
+        return DataFileCheck::NOT_CHECKED;
+    }
+
     if (state.size != size) {
         reason = "the data file has " + std::to_string(state.size) + " bytes, and its index describes "
             + std::to_string(size);

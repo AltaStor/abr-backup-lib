@@ -127,6 +127,9 @@ namespace Abr
     //
     struct StoredFileState
     {
+        // False when the storage says that it has no such file, and the rest is not set then
+        bool exists = true;
+
         uint64_t size = 0;
 
         // The CRC32C the storage keeps with the file, if any
@@ -199,7 +202,8 @@ namespace Abr
         virtual bool readFile(Handle hFile, void *pDataBuf, uint64_t offset, uint32_t dataLength,
                               std::string &error, const std::atomic<bool> *pStop) = 0;
 
-        // Asks the storage about an open file. What went wrong is told in error.
+        // Asks the storage about an open file. A file that is gone is an answer and not a failure.
+        // What went wrong is told in error.
         virtual bool fileState(Handle hFile, StoredFileState &state, std::string &error) = 0;
 
         virtual bool closeFile(Handle hFile) = 0;

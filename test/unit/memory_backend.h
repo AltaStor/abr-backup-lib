@@ -84,6 +84,9 @@ namespace ut
         std::optional<uint32_t> storedCrc;
         bool storedCrcOfWholeFile = false;
 
+        // The storage does not tell about files
+        bool stateUnknown = false;
+
         // Called before every read with the file's name, the offset and the length, from the thread that reads.
         // Returning false fails the read. A hook guards whatever it shares with the test itself.
         std::function<bool(const std::string &, uint64_t, uint32_t)> beforeRead;
@@ -387,11 +390,15 @@ namespace ut
 
         bool fileState(Handle hFile, Abr::StoredFileState &state, std::string &error) override
         {
-            auto *handle = static_cast<MemoryHandle *>(hFile);
-            const auto *data = m_repo.find(handle->name);
-            if (!data) {
-                error = "there is no file '" + handle->name + "'";
+            if (m_repo.stateUnknown) {
+                error = "the storage does not answer";
                 return false;
+            }
+
+            const auto *data = m_repo.find(static_cast<MemoryHandle *>(hFile)->name);
+            if (!data) {
+                state.exists = false;
+                return true;
             }
 
             state.size = data->size();

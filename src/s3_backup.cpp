@@ -1788,11 +1788,11 @@ bool Abr::S3Restore::fileState(Handle hFile, StoredFileState &state, std::string
     auto outcome = pClient->HeadObject(request);
     if (!outcome.IsSuccess()) {
         const auto &failure = outcome.GetError();
-        // The answer to a HEAD request has no text, so the SDK has none to give either
-        error = "the storage did not tell about '" + pFile->m_filename + "': "
-            + (failure.GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND
-                   ? std::string("there is no such object")
-                   : std::string(failure.GetMessage().c_str()));
+        if (failure.GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND) {
+            state.exists = false;
+            return true;
+        }
+        error = "the storage did not tell about '" + pFile->m_filename + "': " + failure.GetMessage();
         return false;
     }
 

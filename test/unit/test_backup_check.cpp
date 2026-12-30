@@ -298,9 +298,27 @@ namespace
         ASSERT_TRUE(restore->open(kPath, "empty"));
         EXPECT_EQ(restore->checkDataFile(m_reason), Abr::DataFileCheck::MATCHES);
 
+        // A restore of it reads nothing, so nothing is lost with the file
         repo.files.erase(dataFile("empty"));
-        EXPECT_EQ(restore->checkDataFile(m_reason), Abr::DataFileCheck::FAILED);
-        EXPECT_NE(m_reason.find("there is no file"), std::string::npos) << m_reason;
+        EXPECT_EQ(restore->checkDataFile(m_reason), Abr::DataFileCheck::NOT_CHECKED);
+        EXPECT_EQ(m_reason, "the data file '" + dataFile("empty") + "' is missing, but the backup stored no data");
         restore->close();
+    }
+
+    TEST_F(DataFileCheckTest, AMissingFileDiffers)
+    {
+        auto restore = newRestore();
+        ASSERT_TRUE(restore->open(kPath, kName));
+        repo.files.erase(dataFile());
+        EXPECT_EQ(restore->checkDataFile(m_reason), Abr::DataFileCheck::DIFFERS);
+        EXPECT_EQ(m_reason, "the data file '" + dataFile() + "' is missing");
+        restore->close();
+    }
+
+    TEST_F(DataFileCheckTest, StorageThatDoesNotAnswerGivesNoVerdict)
+    {
+        repo.stateUnknown = true;
+        EXPECT_EQ(checkFile(), Abr::DataFileCheck::FAILED);
+        EXPECT_EQ(m_reason, "the storage does not answer");
     }
 }
