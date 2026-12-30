@@ -406,7 +406,7 @@ namespace
         EXPECT_EQ(damaged, std::vector<uint32_t>{0});
     }
 
-    // A changed header with a checksum that matches, which claims records of 128 GiB
+    // A changed header with a checksum that matches, which claims records of 4 GiB
     TEST_F(S3BackupManagerTest, MoreRecordsThanTheIndexHoldsAreRefused)
     {
         ASSERT_NO_FATAL_FAILURE(writeBackup("disk", ut::randomBuffer(0x10000, 1)));
@@ -414,7 +414,7 @@ namespace
         auto &index = storage->body(kPath + "/disk" + Abr::INDEX_FILE_EXT);
         Abr::IndexHeader header;
         memcpy(&header, index.data(), sizeof(header));
-        header.index_count = UINT32_MAX;
+        header.index_count = Abr::INDEX_FILE_MAX_RECORDS;
         header.header_crc32c = 0;
         header.header_crc32c = crc32c::Crc32c(reinterpret_cast<const uint8_t *>(&header), sizeof(header));
         memcpy(index.data(), &header, sizeof(header));
@@ -422,7 +422,7 @@ namespace
         ut::CerrCapture cerr;
         std::shared_ptr<Abr::IRestore> restore;
         EXPECT_FALSE(manager->openBackup(kPath, "disk", restore));
-        EXPECT_TRUE(cerr.contains("the last of 4294967295 index records in file " + kPath + "/disk.abri"))
+        EXPECT_TRUE(cerr.contains("the last of 134217727 index records in file " + kPath + "/disk.abri"))
             << cerr.text();
     }
 

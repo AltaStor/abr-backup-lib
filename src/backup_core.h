@@ -222,6 +222,8 @@ namespace Abr
         // Reads the records of an open index file, checks them and takes the digest of the whole index
         bool readRecords(Handle hIndexFile, const std::string &indexPath, const Abr::IndexHeader &indexHeader);
 
+        void freeRecords();
+
         // Refuses records that do not describe one data file of the image, as a changed index may hold with checksums
         // that match
         bool checkRecords(const std::string &indexPath, const Abr::IndexHeader &indexHeader) const;

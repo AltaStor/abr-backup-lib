@@ -729,9 +729,8 @@ namespace
     {
         buildDefaultBackup();
 
-        // One more than a piece has, a number whose size is that of one record in 32 bits, and the most there can be,
-        // which take 64 MiB, 4 GiB and 128 GiB
-        for (const uint32_t count : { 0x200001u, 0x8000001u, UINT32_MAX }) {
+        // One more than a piece has, and the most a backup can have, which take 64 MiB and 4 GiB
+        for (const uint32_t count : { 0x200001u, Abr::INDEX_FILE_MAX_RECORDS }) {
             SCOPED_TRACE(count);
             patchHeader<uint32_t>(offsetof(Abr::IndexHeader, index_count), count);
             resealHeader();
@@ -755,6 +754,47 @@ namespace
             ASSERT_EQ(reads.size(), 2u);
             EXPECT_EQ(reads[1], std::make_pair(end - 1, uint32_t(1)));
         }
+    }
+
+    TEST_F(RestoreCoreTest, MoreRecordsThanABackupCanHaveAreRefusedByTheHeader)
+    {
+        buildDefaultBackup();
+
+        // The second number has the size of one record in 32 bits, and the last one takes 128 GiB
+        for (const uint32_t count : { Abr::INDEX_FILE_MAX_RECORDS + 1, 0x8000001u, UINT32_MAX }) {
+            SCOPED_TRACE(count);
+            patchHeader<uint32_t>(offsetof(Abr::IndexHeader, index_count), count);
+            resealHeader();
+
+            ut::CerrCapture cerr;
+            const int before = repo.reads;
+            auto restore = newRestore();
+            EXPECT_FALSE(restore->open(kPath, kName));
+            EXPECT_TRUE(cerr.contains("the header of file " + indexFile() + " claims " + std::to_string(count)
+                                      + " index records")) << cerr.text();
+            EXPECT_EQ(repo.reads - before, 1) << "the header";
+            EXPECT_EQ(restore->indexRecords(), nullptr);
+            EXPECT_EQ(repo.openHandles, 0);
+        }
+    }
+
+    // As a sparse file has it: the length is right, and there is nothing behind the records of the backup
+    TEST_F(RestoreCoreTest, ALongIndexIsReadNoFurtherThanItHoldsRecords)
+    {
+        buildDefaultBackup();
+        patchHeader<uint32_t>(offsetof(Abr::IndexHeader, index_count), 1000);
+        resealHeader();
+        repo.find(indexFile())->resize(Abr::INDEX_FILE_HEADER_SIZE + 1000 * Abr::INDEX_FILE_RECORD_SIZE);
+
+        ut::CerrCapture cerr;
+        const int before = repo.reads;
+        auto restore = newRestore();
+        restore->setRecordsPerRead(1);
+        EXPECT_FALSE(restore->open(kPath, kName));
+        EXPECT_TRUE(cerr.contains("index record 2 in file " + indexFile() + " has no length")) << cerr.text();
+        EXPECT_EQ(repo.reads - before, 5) << "the header, the end, two records and the first that is empty";
+        EXPECT_EQ(restore->indexRecords(), nullptr);
+        EXPECT_EQ(repo.openHandles, 0);
     }
 
     TEST_F(RestoreCoreTest, AnIndexOfOnePieceTakesOneRead)

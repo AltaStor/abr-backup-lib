@@ -385,9 +385,10 @@ Readers report the retention found on the `.abri` object as the backup's retenti
    Refuse a header with a reserved flag set, or with `key_wrap` set and no encryption or costs outside the limits.
    If the backup is encrypted, unwrap the DEK the way `key_wrap` says.
 3. Read `index_count × 32` bytes at `index_offset`, and check `index_crc32c` when there are records.
-   The size takes 64 bits: from 134,217,728 records on it is 4 GiB and more.
-   Make sure that the file is long enough before taking memory for a large number of records: a changed header can
-   claim 128 GiB of them.
+   Refuse a backup with more than 134,217,727 records.
+   A changed header can still claim almost 4 GiB of them.
+   Make sure that the file is long enough before reserving memory for a large number of records, and stop at the first
+   record without a length: a sparse file has any length and holds nothing.
    Refuse the backup if any record has a `file_id` other than `0`, if the records break one of the rules under
    [IndexRecord](#indexrecord-32-bytes), or if they do not add up to `orig_data_size` and `stored_data_size`.
    Compare the [index digest](#index-digest) with the one that was recorded, where there is one.
@@ -417,7 +418,7 @@ Readers report the retention found on the `.abri` object as the backup's retenti
   The records of one more would take 4 GiB, a size that versions of the software up to 26.12 computed in 32 bits:
   they would open such a backup as one without most of its data.
   The records stay in memory while a backup is written, 32 bytes each, and twice as much when the index is stored.
-  Readers take any number the header can hold.
+  Readers refuse a header that claims more.
 - **Write alignment is not recorded.**
   `BackupInfo.alignment` is validated at creation (1 MiB or less) but is not stored in the header and does not affect
   the layout.

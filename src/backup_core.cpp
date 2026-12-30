@@ -898,11 +898,16 @@ uint32_t Abr::BackupCore::findNonEmptyBlockLength(uint8_t *buf, uint32_t length,
 
 Abr::RestoreCore::~RestoreCore()
 {
-    if (m_pIndexRecords) {
-        delete[] m_pIndexRecords;
-    }
+    freeRecords();
 
     assert(m_hDataFile == nullptr);
+}
+
+void Abr::RestoreCore::freeRecords()
+{
+    ::operator delete[](m_pIndexRecords);
+    m_pIndexRecords = nullptr;
+    m_numIndexRecords = 0;
 }
 
 bool Abr::RestoreCore::readHeader(Handle hIndexFile, const std::string &indexPath, Abr::IndexHeader &indexHeader)
@@ -1043,6 +1048,12 @@ bool Abr::RestoreCore::readIndexDigest(const std::string &path, const std::strin
     return sha256.finish(digest);
 }
 
+// A record of no data, which no backup has
+static bool hasNoLength(const Abr::IndexRecord &record)
+{
+    return record.orig_length == 0 || record.chunk_length == 0;
+}
+
 bool Abr::RestoreCore::readRecords(Handle hIndexFile, const std::string &indexPath,
                                    const Abr::IndexHeader &indexHeader)
 {
@@ -1052,8 +1063,13 @@ bool Abr::RestoreCore::readRecords(Handle hIndexFile, const std::string &indexPa
     // A backup that stored nothing, of an image without any data or an incremental without any change, has no records.
     // It is a valid backup with an empty data file, and its header has no checksum of the records to check.
     m_numIndexRecords = indexHeader.index_count;
+    if (m_numIndexRecords > Abr::INDEX_FILE_MAX_RECORDS) {
+        std::cerr << "Error: the header of file " << indexPath << " claims " << m_numIndexRecords
+                  << " index records, and a backup has at most " << Abr::INDEX_FILE_MAX_RECORDS << std::endl;
+        return false;
+    }
     if (m_numIndexRecords) {
-        // A changed header can claim records of up to 128 GiB, and memory is taken for all of them at once.
+        // A changed header can claim more records than the file holds, and memory is reserved for all of them at once.
         // So the end of the last one is read first, where the records take more than one piece.
         char last;
         const uint64_t end = indexHeader.index_offset + Abr::indexRecordsSize(m_numIndexRecords);
@@ -1063,7 +1079,9 @@ bool Abr::RestoreCore::readRecords(Handle hIndexFile, const std::string &indexPa
             return false;
         }
 
-        m_pIndexRecords = new (std::nothrow) Abr::IndexRecord[m_numIndexRecords];
+        // The memory stays untouched, so the system provides it only as the records arrive
+        m_pIndexRecords = static_cast<Abr::IndexRecord *>(
+            ::operator new[](static_cast<size_t>(Abr::indexRecordsSize(m_numIndexRecords)), std::nothrow));
         if (!m_pIndexRecords) {
             std::cerr << "Memory alloc error!\n";
             return false;
@@ -1083,6 +1101,15 @@ bool Abr::RestoreCore::readRecords(Handle hIndexFile, const std::string &indexPa
             crc = crc32c::Extend(crc, reinterpret_cast<const uint8_t *>(pPiece), length);
             digest.update(pPiece, length);
             first += count;
+
+            // A file can have the length without the records: a sparse one reads as zeros and takes no space.
+            // So the first piece with a record that says nothing is also the last one that takes memory.
+            const auto *pEmpty = std::find_if(pPiece, pPiece + count, hasNoLength);
+            if (first < m_numIndexRecords && pEmpty != pPiece + count) {
+                std::cerr << "Error: index record " << pEmpty - m_pIndexRecords << " in file " << indexPath
+                          << " has no length" << std::endl;
+                return false;
+            }
         }
 
         if (crc != indexHeader.index_crc32c) {
@@ -1115,7 +1142,7 @@ bool Abr::RestoreCore::checkRecords(const std::string &indexPath, const Abr::Ind
             return refuse("refers to data file " + std::to_string(record.file_id)
                           + ", only single data file backups are supported");
         }
-        if (record.orig_length == 0 || record.chunk_length == 0) {
+        if (hasNoLength(record)) {
             return refuse("has no length");
         }
         if (record.orig_offset > indexHeader.image_size
@@ -1232,9 +1259,7 @@ bool Abr::RestoreCore::open(const std::string &path, const std::string &name, co
     closeFile(hIndexFile);
 
     if (!recordsRead || !checkRecords(indexPath, indexHeader)) {
-        delete[] m_pIndexRecords;
-        m_pIndexRecords = nullptr;
-        m_numIndexRecords = 0;
+        freeRecords();
         return false;
     }
 
