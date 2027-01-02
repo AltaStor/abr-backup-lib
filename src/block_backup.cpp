@@ -74,6 +74,14 @@ bool Abr::BlockBackup::prepare(const std::string &key, std::string &error)
         error = "it names no block store";
         return false;
     }
+    // Found now and not when the index is written, after all the blocks
+    std::string scope;
+    if (!storeScope(m_info.store, scope)
+        || (!scope.empty() && m_path != scope && m_path.compare(0, scope.size() + 1, scope + "/") != 0)) {
+        error = "the block store '" + m_info.store + "' does not lie in the folder .blocks of the folder of the backup "
+                "or of one above it";
+        return false;
+    }
     if (m_info.compression > BLOCK_LEVEL_MAX) {
         error = "unsupported compression level " + std::to_string(m_info.compression);
         return false;

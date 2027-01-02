@@ -7,11 +7,13 @@
 #include "file_block_store.h"
 #include "block_crypto.h"
 #include "file_util.h"
+#include "parallel.h"
 #include "store_description.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <system_error>
@@ -190,6 +192,30 @@ namespace
         }();
         return start + "-" + std::to_string(counter++);
     }
+
+#ifndef _WIN32
+    // Whether one flush of the file system serves every file of a folder, as on the local file systems a repository
+    // is kept on, by the numbers the kernel has for them
+    bool flushesAsOne([[maybe_unused]] int folder)
+    {
+#ifdef __linux__
+        struct statfs info = {};
+        if (::fstatfs(folder, &info) == 0) {
+            switch (static_cast<uint32_t>(info.f_type)) {
+            case 0x0000EF53: // ext4
+            case 0x58465342: // XFS
+            case 0x9123683E: // Btrfs
+            case 0x2FC12FC1: // ZFS
+            case 0x01021994: // tmpfs, which keeps nothing through a crash in any case
+                return true;
+            default:
+                break;
+            }
+        }
+#endif
+        return false;
+    }
+#endif
 }
 
 bool Abr::createFileBlockStore(const std::string &repository, const std::string &store,
@@ -249,7 +275,8 @@ bool Abr::createFileBlockStore(const std::string &repository, const std::string 
 }
 
 Abr::FileBlockStore::FileBlockStore(const FileBlockStoreParams &params)
-    : m_store(folderIn(params.repository, params.store))
+    : m_repository(params.repository)
+    , m_store(folderIn(params.repository, params.store))
     , m_neverBatch(params.flushEach)
 {
     if (m_store.empty()) {
@@ -292,23 +319,9 @@ bool Abr::FileBlockStore::prepareFlush([[maybe_unused]] std::string &error)
         error = "failed to open the folder '" + base.string() + "': " + errnoText(errno);
         return false;
     }
-#ifdef __linux__
-    // The local file systems a repository is kept on, by the numbers the kernel has for them
-    struct statfs info = {};
-    if (::fstatfs(fd, &info) == 0) {
-        switch (static_cast<uint32_t>(info.f_type)) {
-        case 0x0000EF53: // ext4
-        case 0x58465342: // XFS
-        case 0x9123683E: // Btrfs
-        case 0x2FC12FC1: // ZFS
-        case 0x01021994: // tmpfs, which keeps nothing through a crash in any case
-            m_flushEach = m_neverBatch;
-            break;
-        default:
-            break;
-        }
+    if (flushesAsOne(fd)) {
+        m_flushEach = m_neverBatch;
     }
-#endif
     m_syncFd = fd;
 #endif
     return true;
@@ -607,6 +620,475 @@ bool Abr::FileBlockStore::get(const BlockName &name, size_t maxLength, std::vect
     }
     object.clear();
     return true;
+}
+
+namespace
+{
+    // The moment a file was written last, in seconds since 1970
+    int64_t writeTime(const fs::directory_entry &entry, std::error_code &ec)
+    {
+        const fs::file_time_type time = entry.last_write_time(ec);
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::file_clock::to_sys(time).time_since_epoch())
+            .count();
+    }
+
+    bool isLevelName(const std::string &name)
+    {
+        return name.size() == 2 && name.find_first_not_of("0123456789abcdef") == std::string::npos;
+    }
+
+    bool isUnfinished(const std::string &name)
+    {
+        const size_t length = strlen(UNFINISHED_EXT);
+        return name.size() > length && name.compare(name.size() - length, length, UNFINISHED_EXT) == 0;
+    }
+
+    // Takes a file of a pass with its name and the two folder levels it lies in.
+    // A pass ends early when it returns false.
+    using FileVisitor = std::function<bool(const fs::directory_entry &, const std::string &, const std::string &)>;
+
+    // Visits every file in the two folder levels below a folder.
+    // A folder that is not there holds nothing. A file that goes away during the pass is left out.
+    bool walkLevels(const fs::path &top, const FileVisitor &visit, std::string &error)
+    {
+        std::error_code ec;
+        const auto failed = [&](const fs::path &folder) {
+            if (!ec || ec == std::errc::no_such_file_or_directory) {
+                return false;
+            }
+            error = "failed to read the folder '" + folder.string() + "': " + ec.message();
+            return true;
+        };
+
+        for (fs::directory_iterator first(top, ec), end; !ec && first != end; first.increment(ec)) {
+            const std::string firstName = first->path().filename().string();
+            if (!isLevelName(firstName)) {
+                continue;
+            }
+            std::error_code inner;
+            for (fs::directory_iterator second(first->path(), inner); !inner && second != end;
+                 second.increment(inner)) {
+                const std::string secondName = second->path().filename().string();
+                if (!isLevelName(secondName)) {
+                    continue;
+                }
+                std::error_code innermost;
+                for (fs::directory_iterator file(second->path(), innermost); !innermost && file != end;
+                     file.increment(innermost)) {
+                    if (!visit(*file, file->path().filename().string(), firstName + secondName)) {
+                        return true;
+                    }
+                }
+                ec = innermost;
+                if (failed(second->path())) {
+                    return false;
+                }
+            }
+            ec = inner;
+            if (failed(first->path())) {
+                return false;
+            }
+            ec.clear();
+        }
+        return !failed(top);
+    }
+
+    // Visits the blocks below a folder: the files that have the name of a block and lie in the levels of that name
+    bool walkBlocks(const fs::path &top, const Abr::BlockVisitor &visit, std::string &error)
+    {
+        std::string problem;
+        const bool walked = walkLevels(top, [&](const fs::directory_entry &file, const std::string &name,
+                                                 const std::string &levels) {
+            Abr::BlockEntry entry;
+            if (!Abr::parseBlockName(name, entry.name) || name.compare(0, 4, levels) != 0) {
+                return true;
+            }
+            std::error_code ec;
+            const uintmax_t size = file.file_size(ec);
+            const int64_t time = ec ? 0 : writeTime(file, ec);
+            if (ec == std::errc::no_such_file_or_directory) {
+                return true;
+            }
+            if (ec) {
+                problem = "failed to look at '" + file.path().string() + "': " + ec.message();
+                return false;
+            }
+            entry.size = size;
+            entry.time = time;
+            return visit(entry);
+        }, error);
+        if (walked && !problem.empty()) {
+            error = problem;
+            return false;
+        }
+        return walked;
+    }
+}
+
+fs::path Abr::FileBlockStore::sidePlace(const char *folder, const BlockName &name) const
+{
+    const std::string text = blockNameText(name);
+    return m_store / folder / text.substr(0, 2) / text.substr(2, 2) / text;
+}
+
+bool Abr::FileBlockStore::ownsStore(std::string &error) const
+{
+    if (!m_problem.empty()) {
+        error = m_problem;
+        return false;
+    }
+    return m_sessionBlocks.empty() || notForThisStore(error);
+}
+
+bool Abr::FileBlockStore::listBlocks(const BlockVisitor &visit, std::string &error)
+{
+    return ownsStore(error) && walkBlocks(m_store, visit, error);
+}
+
+bool Abr::FileBlockStore::listHidden(const BlockVisitor &visit, std::string &error)
+{
+    return ownsStore(error) && walkBlocks(m_store / STORE_TRASH_FOLDER, visit, error);
+}
+
+bool Abr::FileBlockStore::listDamaged(const std::function<bool(const BlockName &)> &visit, std::string &error)
+{
+    const BlockVisitor byName = [&](const BlockEntry &entry) { return visit(entry.name); };
+    return ownsStore(error) && walkBlocks(m_store / STORE_DAMAGED_FOLDER, byName, error);
+}
+
+bool Abr::FileBlockStore::hide(const BlockName &name, std::string &error)
+{
+    if (!ownsStore(error)) {
+        return false;
+    }
+    const fs::path place = placesOf(name)[0];
+    const fs::path hidden = sidePlace(STORE_TRASH_FOLDER, name);
+    if (!haveFolder(hidden.parent_path(), error)) {
+        return false;
+    }
+    std::error_code ec;
+    fs::rename(place, hidden, ec);
+    if (ec == std::errc::no_such_file_or_directory) {
+        return true;
+    }
+    if (ec) {
+        error = "failed to hide the block '" + place.string() + "': " + ec.message();
+        return false;
+    }
+    // The file tells when it was hidden, and no longer when it was stored
+    fs::last_write_time(hidden, fs::file_time_type::clock::now(), ec);
+    if (ec) {
+        error = "failed to note when the block '" + hidden.string() + "' was hidden: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool Abr::FileBlockStore::putBack(const BlockName &name, bool &back, std::string &error)
+{
+    back = false;
+    if (!ownsStore(error)) {
+        return false;
+    }
+    const fs::path place = placesOf(name)[0];
+    const fs::path hidden = sidePlace(STORE_TRASH_FOLDER, name);
+    std::error_code ec;
+    if (!fs::exists(hidden, ec)) {
+        return true;
+    }
+    if (!haveFolder(place.parent_path(), error)) {
+        return false;
+    }
+    std::string problem;
+    FileUtil::putInPlace(hidden.string(), place.string(), back, problem, false);
+    if (back) {
+        return true;
+    }
+    // A writer stored the block again meanwhile, and the hidden one is of no use
+    if (fs::exists(place, ec)) {
+        fs::remove(hidden, ec);
+        return true;
+    }
+    error = "failed to put the block '" + place.string() + "' back: " + problem;
+    return false;
+}
+
+bool Abr::FileBlockStore::purge(const BlockName &name, bool &gone, bool &held, std::string &error)
+{
+    gone = false;
+    held = false;
+    if (!ownsStore(error)) {
+        return false;
+    }
+    const fs::path hidden = sidePlace(STORE_TRASH_FOLDER, name);
+    std::error_code ec;
+    gone = fs::remove(hidden, ec);
+    if (ec) {
+        error = "failed to delete the hidden block '" + hidden.string() + "': " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool Abr::FileBlockStore::noteDamaged(const BlockName &name, bool damaged, std::string &error)
+{
+    if (!ownsStore(error)) {
+        return false;
+    }
+    const fs::path note = sidePlace(STORE_DAMAGED_FOLDER, name);
+    std::error_code ec;
+    if (!damaged) {
+        fs::remove(note, ec);
+        if (ec) {
+            error = "failed to remove '" + note.string() + "': " + ec.message();
+            return false;
+        }
+        return true;
+    }
+    if (!haveFolder(note.parent_path(), error)) {
+        return false;
+    }
+    bool exists = false;
+    bool noFolder = false;
+    std::string problem;
+    if (!writeNewFile(note, "", 0, false, exists, noFolder, problem) && !exists) {
+        error = "failed to write '" + note.string() + "': " + problem;
+        return false;
+    }
+    return true;
+}
+
+bool Abr::FileBlockStore::raiseCounter(uint64_t &counter, std::string &error)
+{
+    if (!ownsStore(error) || !readCounter(counter, error)) {
+        return false;
+    }
+    ++counter;
+    const std::string text = std::to_string(counter) + "\n";
+    const fs::path place = m_store / STORE_COUNTER_NAME;
+    const fs::path written = m_store / (std::string(STORE_COUNTER_NAME) + "." + uniqueTag() + UNFINISHED_EXT);
+
+    // Writers go by the counter, so a new value is on stable storage before it takes the place of the old one
+    bool exists = false;
+    bool noFolder = false;
+    std::string problem;
+    std::error_code ec;
+    if (!writeNewFile(written, text.data(), text.size(), true, exists, noFolder, problem)) {
+        error = "failed to write '" + written.string() + "': " + problem;
+        return false;
+    }
+    fs::rename(written, place, ec);
+    if (ec) {
+        error = "failed to write '" + place.string() + "': " + ec.message();
+        fs::remove(written, ec);
+        return false;
+    }
+    return true;
+}
+
+bool Abr::FileBlockStore::removeLeftovers(int64_t before, uint64_t &removed, std::string &error)
+{
+    removed = 0;
+    if (!ownsStore(error)) {
+        return false;
+    }
+    const auto removeOld = [&](const fs::directory_entry &file) {
+        std::error_code ec;
+        if (isUnfinished(file.path().filename().string()) && writeTime(file, ec) < before && !ec
+            && fs::remove(file.path(), ec)) {
+            ++removed;
+        }
+    };
+
+    // Beside the blocks, where writers leave them, and at the top of the store, where the counter is written
+    const auto inLevels = [&](const fs::directory_entry &file, const std::string &, const std::string &) {
+        removeOld(file);
+        return true;
+    };
+    if (!walkLevels(m_store, inLevels, error) || !walkLevels(m_store / STORE_TRASH_FOLDER, inLevels, error)) {
+        return false;
+    }
+    std::error_code ec;
+    for (fs::directory_iterator file(m_store, ec), end; !ec && file != end; file.increment(ec)) {
+        std::error_code kind;
+        if (file->is_regular_file(kind)) {
+            removeOld(*file);
+        }
+    }
+    if (ec) {
+        error = "failed to read the folder '" + m_store.string() + "': " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+namespace
+{
+    // Removes the folders below a folder that hold nothing any more, and the folder itself
+    void removeEmptyFolders(const fs::path &top)
+    {
+        std::error_code ec;
+        std::vector<fs::path> folders;
+        for (fs::recursive_directory_iterator entry(top, ec), end; !ec && entry != end; entry.increment(ec)) {
+            if (entry->is_directory(ec)) {
+                folders.push_back(entry->path());
+            }
+        }
+        for (auto folder = folders.rbegin(); folder != folders.rend(); ++folder) {
+            fs::remove(*folder, ec);
+        }
+        fs::remove(top, ec);
+    }
+}
+
+bool Abr::FileBlockStore::acceptFrom(const std::string &session, size_t maxLength, uint32_t threads,
+                                     const BlockCheck &check, AcceptedBlocks &result, std::string &error)
+{
+    result = AcceptedBlocks();
+    if (!ownsStore(error)) {
+        return false;
+    }
+    const fs::path sessionFolder = folderIn(m_repository, session);
+    if (sessionFolder.empty()) {
+        error = "'" + session + "' is no path of a session in a repository";
+        return false;
+    }
+    const fs::path top = sessionFolder / BLOCKS_FOLDER;
+
+    // What the writer left: blocks by their names, wherever they lie below the folder, and files it did not finish
+    struct Found
+    {
+        fs::path file;
+        BlockName name;
+        uint64_t size = 0;
+    };
+    std::vector<Found> found;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator entry(top, ec), end; !ec && entry != end; entry.increment(ec)) {
+        std::error_code kind;
+        if (!entry->is_regular_file(kind)) {
+            continue;
+        }
+        const std::string fileName = entry->path().filename().string();
+        Found block;
+        block.file = entry->path();
+        if (isUnfinished(fileName)) {
+            if (fs::remove(entry->path(), kind)) {
+                ++result.leftovers;
+            }
+        } else if (parseBlockName(fileName, block.name)) {
+            block.size = entry->file_size(kind);
+            found.push_back(block);
+        } else {
+            result.refused.push_back(fs::relative(entry->path(), top, kind).generic_string()
+                                     + ": it has no name of a block");
+        }
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        error = "failed to read the folder '" + top.string() + "': " + ec.message();
+        return false;
+    }
+
+    // Every block is read and compared with its name before any of them is relied on
+    std::mutex lock;
+    if (!forEach(found.size(), threads, nullptr, [&](size_t i, std::string &problem) {
+            std::vector<uint8_t> object;
+            bool there = false;
+            std::string reason;
+            if (!readWholeFile(found[i].file, maxLength, object, there, reason)) {
+                // A file of a size that no block has is refused as any other that is no block
+                if (reason.find("longer than") == std::string::npos) {
+                    problem = "failed to read '" + found[i].file.string() + "': " + reason;
+                    return false;
+                }
+            } else if (!there) {
+                problem = "'" + found[i].file.string() + "' went away while it was checked";
+                return false;
+            } else if (check(found[i].name, object, reason)) {
+                return true;
+            }
+            std::lock_guard<std::mutex> oneAtATime(lock);
+            result.refused.push_back(blockNameText(found[i].name) + ": " + reason);
+            return true;
+        }, error)) {
+        return false;
+    }
+    if (!result.refused.empty()) {
+        std::sort(result.refused.begin(), result.refused.end());
+        return true;
+    }
+    if (found.empty()) {
+        removeEmptyFolders(top);
+        return true;
+    }
+
+    // A block gets its name in the store only once it is on stable storage: with one flush for all of them where
+    // that works, and with a flush of each elsewhere
+    bool asOne = false;
+#ifndef _WIN32
+    const int folder = ::open(top.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (folder < 0) {
+        error = "failed to open the folder '" + top.string() + "': " + errnoText(errno);
+        return false;
+    }
+    asOne = flushesAsOne(folder);
+#ifdef __linux__
+    const bool flushed = !asOne || ::syncfs(folder) == 0;
+    const int flushError = errno;
+    ::close(folder);
+    if (!flushed) {
+        error = "flushing the storage of '" + top.string() + "' failed: " + errnoText(flushError);
+        return false;
+    }
+#else
+    ::close(folder);
+    asOne = false;
+#endif
+#endif
+    if (!asOne && !forEach(found.size(), threads, nullptr, [&](size_t i, std::string &problem) {
+            std::string reason;
+            if (!FileUtil::flushFile(found[i].file.string(), reason)) {
+                problem = "flushing '" + found[i].file.string() + "' failed: " + reason;
+                return false;
+            }
+            return true;
+        }, error)) {
+        return false;
+    }
+
+    if (!forEach(found.size(), threads, nullptr, [&](size_t i, std::string &problem) {
+            const fs::path place = placesOf(found[i].name)[0];
+            if (!haveFolder(place.parent_path(), problem)) {
+                return false;
+            }
+            bool inPlace = false;
+            std::string reason;
+            FileUtil::putInPlace(found[i].file.string(), place.string(), inPlace, reason, false);
+            std::error_code gone;
+            if (!inPlace) {
+                // The store has the block, from another session or from an earlier try at this one
+                if (!fs::exists(place, gone)) {
+                    problem = "failed to move the block '" + found[i].file.string() + "' into the store: " + reason;
+                    return false;
+                }
+                fs::remove(found[i].file, gone);
+            }
+            std::lock_guard<std::mutex> oneAtATime(lock);
+            if (inPlace) {
+                ++result.movedBlocks;
+                result.movedBytes += found[i].size;
+            } else {
+                ++result.storedBlocks;
+            }
+            return true;
+        }, error)) {
+        return false;
+    }
+
+    // The names last through a crash as well, where the file system has one flush for all
+    removeEmptyFolders(top);
+    return prepareFlush(error) && syncStorage(error);
 }
 
 bool Abr::FileRepositoryIo::readPiece(const std::string &name, uint64_t offset, size_t length, void *buffer,

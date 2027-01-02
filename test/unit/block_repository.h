@@ -10,6 +10,10 @@
 
 #include <aws/core/http/HttpClientFactory.h>
 
+#include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <string>
@@ -33,11 +37,13 @@ namespace bt
     {
         bool s3;
         bool encrypted;
+        bool versions = false; // a bucket that keeps the versions of its objects
     };
 
     inline std::string nameOf(const testing::TestParamInfo<Where> &info)
     {
-        return std::string(info.param.s3 ? "S3" : "Files") + (info.param.encrypted ? "Encrypted" : "Plain");
+        return std::string(info.param.s3 ? "S3" : "Files") + (info.param.encrypted ? "Encrypted" : "Plain")
+            + (info.param.versions ? "Versions" : "");
     }
 
     //
@@ -84,6 +90,7 @@ namespace bt
                 io = std::make_shared<Abr::FileRepositoryIo>(params.m_folder);
                 return;
             }
+            storage->versioned = GetParam().versions;
             Aws::Http::SetHttpClientFactory(Aws::MakeShared<ut::MemoryS3ClientFactory>("MemoryS3", storage));
             Abr::S3BackupManagerParams params;
             params.m_size = sizeof(params);
@@ -220,6 +227,24 @@ namespace bt
             return digest;
         }
 
+        // Lets time pass for everything that is stored so far
+        void age(int64_t seconds)
+        {
+            if (GetParam().s3) {
+                storage->now += seconds;
+                return;
+            }
+            for (const auto &entry : std::filesystem::recursive_directory_iterator(folder.path())) {
+                if (entry.is_regular_file()) {
+                    std::filesystem::last_write_time(entry.path(),
+                                                     entry.last_write_time() - std::chrono::seconds(seconds));
+                }
+            }
+        }
+
+        // The time by the clock of the storage
+        int64_t storageTime() const { return GetParam().s3 ? storage->now : static_cast<int64_t>(time(nullptr)); }
+
         std::shared_ptr<Abr::IRestore> open(const std::string &path, const std::string &name, const std::string &key)
         {
             std::shared_ptr<Abr::IRestore> restore;
@@ -244,4 +269,8 @@ namespace bt
 
     inline const auto everywhere = testing::Values(Where{false, false}, Where{false, true}, Where{true, false},
                                                    Where{true, true});
+
+    // The ways blocks are hidden: in a folder, in a bucket without versions and in one with them
+    inline const auto everyStorage = testing::Values(Where{false, false}, Where{true, false},
+                                                     Where{true, false, true}, Where{true, true, true});
 }

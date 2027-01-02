@@ -8,12 +8,20 @@
 #include "block_crypto.h"
 #include "s3_util.h"
 
+#include <algorithm>
 #include <cstring>
+#include <map>
 
+#include <aws/core/http/URI.h>
 #include <aws/core/utils/HashingUtils.h>
 #include <aws/core/utils/stream/PreallocatedStreamBuf.h>
+#include <aws/s3/model/CopyObjectRequest.h>
+#include <aws/s3/model/DeleteObjectRequest.h>
+#include <aws/s3/model/GetBucketVersioningRequest.h>
 #include <aws/s3/model/GetObjectRequest.h>
 #include <aws/s3/model/HeadObjectRequest.h>
+#include <aws/s3/model/ListObjectVersionsRequest.h>
+#include <aws/s3/model/ListObjectsV2Request.h>
 #include <aws/s3/model/PutObjectRequest.h>
 
 namespace
@@ -269,11 +277,12 @@ bool Abr::S3BlockStore::readCounter(uint64_t &counter, std::string &error)
 bool Abr::S3BlockStore::ask(const BlockName &name, BlockState &state, std::string &error)
 {
     state = BlockState();
-    if (!m_problem.empty()) {
-        error = m_problem;
-        return false;
-    }
-    const std::string key = keyOf(name);
+    return ready(error) && askKey(keyOf(name), state, error);
+}
+
+bool Abr::S3BlockStore::askKey(const std::string &key, BlockState &state, std::string &error)
+{
+    state = BlockState();
 
     Aws::S3::Model::HeadObjectRequest request;
     request.SetBucket(m_params.bucket);
@@ -372,6 +381,459 @@ bool Abr::S3BlockStore::get(const BlockName &name, size_t maxLength, std::vector
         return false;
     }
     return read(keyOf(name), maxLength, object, found, error);
+}
+
+namespace
+{
+    // The block that a key below a folder of the store stands for: its name in the two levels of that name
+    bool blockOfKey(const std::string &folder, const Aws::String &key, Abr::BlockName &name)
+    {
+        const size_t nameLength = 2 * Abr::BLOCK_NAME_SIZE;
+        if (key.size() != folder.size() + 6 + nameLength || key.compare(0, folder.size(), folder.c_str()) != 0) {
+            return false;
+        }
+        const std::string text(key.c_str() + key.size() - nameLength, nameLength);
+        return Abr::parseBlockName(text, name) && folder + Abr::blockPath(name) == key.c_str();
+    }
+}
+
+bool Abr::S3BlockStore::ready(std::string &error) const
+{
+    if (!m_problem.empty()) {
+        error = m_problem;
+        return false;
+    }
+    return true;
+}
+
+std::string Abr::S3BlockStore::sideKey(const char *folder, const BlockName &name) const
+{
+    return m_params.store + "/" + folder + "/" + blockPath(name);
+}
+
+bool Abr::S3BlockStore::keepsVersions(bool &versions, std::string &error)
+{
+    std::lock_guard<std::mutex> lock(m_versionsLock);
+    if (m_versions < 0) {
+        Aws::S3::Model::GetBucketVersioningRequest request;
+        request.SetBucket(m_params.bucket);
+        Aws::S3::Model::GetBucketVersioningOutcome outcome;
+        std::chrono::milliseconds waited{0};
+        const AttemptResult result = m_params.retry->run([&] {
+            outcome = m_params.client->GetBucketVersioning(request);
+            return attemptResult(outcome);
+        }, nullptr, &waited);
+
+        if (result == AttemptResult::Done) {
+            m_versions = outcome.GetResult().GetStatus() == Aws::S3::Model::BucketVersioningStatus::Enabled ? 1 : 0;
+        } else if (outcome.GetError().ShouldRetry()) {
+            error = "the storage did not tell whether the bucket keeps versions: "
+                + std::string(outcome.GetError().GetMessage().c_str()) + S3Util::triedFor(waited);
+            return false;
+        } else {
+            // A storage that does not answer the question is taken for one without versions. A block is then copied
+            // aside before it is deleted, which loses nothing where the bucket keeps versions after all.
+            m_versions = 0;
+        }
+    }
+    versions = m_versions == 1;
+    return true;
+}
+
+bool Abr::S3BlockStore::listKeys(const std::string &folder, const std::string &after, const BlockVisitor &visit,
+                                 std::string &error)
+{
+    Aws::S3::Model::ListObjectsV2Request request;
+    request.SetBucket(m_params.bucket);
+    request.SetPrefix(folder);
+    if (!after.empty()) {
+        request.SetStartAfter(after);
+    }
+    while (true) {
+        Aws::S3::Model::ListObjectsV2Outcome outcome;
+        std::chrono::milliseconds waited{0};
+        const AttemptResult result = m_params.retry->run([&] {
+            outcome = m_params.client->ListObjectsV2(request);
+            return attemptResult(outcome);
+        }, nullptr, &waited);
+        if (result != AttemptResult::Done) {
+            error = "failed to list '" + folder + "': " + std::string(outcome.GetError().GetMessage().c_str())
+                + S3Util::triedFor(waited);
+            return false;
+        }
+        for (const auto &object : outcome.GetResult().GetContents()) {
+            BlockEntry entry;
+            if (!blockOfKey(folder, object.GetKey(), entry.name)) {
+                continue;
+            }
+            entry.size = static_cast<uint64_t>(object.GetSize());
+            entry.time = object.GetLastModified().Millis() / 1000;
+            if (!visit(entry)) {
+                return true;
+            }
+        }
+        if (!outcome.GetResult().GetIsTruncated()) {
+            return true;
+        }
+        request.SetContinuationToken(outcome.GetResult().GetNextContinuationToken());
+    }
+}
+
+bool Abr::S3BlockStore::listVersions(const std::string &prefix, const std::string &after,
+                                     const std::function<bool(const KeyVersion &)> &visit, std::string &error,
+                                     const std::function<bool()> &pageDone)
+{
+    Aws::S3::Model::ListObjectVersionsRequest request;
+    request.SetBucket(m_params.bucket);
+    request.SetPrefix(prefix);
+    if (!after.empty()) {
+        request.SetKeyMarker(after);
+    }
+    while (true) {
+        Aws::S3::Model::ListObjectVersionsOutcome outcome;
+        std::chrono::milliseconds waited{0};
+        const AttemptResult result = m_params.retry->run([&] {
+            outcome = m_params.client->ListObjectVersions(request);
+            return attemptResult(outcome);
+        }, nullptr, &waited);
+        if (result != AttemptResult::Done) {
+            error = "failed to list the versions below '" + prefix + "': "
+                + std::string(outcome.GetError().GetMessage().c_str()) + S3Util::triedFor(waited);
+            return false;
+        }
+        const auto &page = outcome.GetResult();
+        for (const auto &version : page.GetVersions()) {
+            const KeyVersion entry{version.GetKey().c_str(), version.GetVersionId().c_str(), false,
+                                   version.GetIsLatest(), version.GetLastModified().Millis() / 1000,
+                                   static_cast<uint64_t>(version.GetSize())};
+            if (!visit(entry)) {
+                return true;
+            }
+        }
+        for (const auto &marker : page.GetDeleteMarkers()) {
+            const KeyVersion entry{marker.GetKey().c_str(), marker.GetVersionId().c_str(), true, marker.GetIsLatest(),
+                                   marker.GetLastModified().Millis() / 1000, 0};
+            if (!visit(entry)) {
+                return true;
+            }
+        }
+        if ((pageDone && !pageDone()) || !page.GetIsTruncated()) {
+            return true;
+        }
+        request.SetKeyMarker(page.GetNextKeyMarker());
+        request.SetVersionIdMarker(page.GetNextVersionIdMarker());
+    }
+}
+
+bool Abr::S3BlockStore::versionsOf(const std::string &key, std::vector<KeyVersion> &versions, std::string &error)
+{
+    versions.clear();
+    return listVersions(key, "", [&](const KeyVersion &version) {
+        if (version.key == key) {
+            versions.push_back(version);
+        }
+        return true;
+    }, error);
+}
+
+bool Abr::S3BlockStore::deleteKey(const std::string &key, const std::string &versionId, bool &refused,
+                                  std::string &error)
+{
+    refused = false;
+    Aws::S3::Model::DeleteObjectRequest request;
+    request.SetBucket(m_params.bucket);
+    request.SetKey(key);
+    if (!versionId.empty()) {
+        request.SetVersionId(versionId);
+    }
+    Aws::S3::Model::DeleteObjectOutcome outcome;
+    std::chrono::milliseconds waited{0};
+    const AttemptResult result = m_params.retry->run([&] {
+        outcome = m_params.client->DeleteObject(request);
+        return attemptResult(outcome);
+    }, nullptr, &waited);
+    if (result == AttemptResult::Done || isStatus(outcome.GetError(), Aws::Http::HttpResponseCode::NOT_FOUND)) {
+        return true;
+    }
+    // A version under a lock that has not ended
+    if (!versionId.empty() && isStatus(outcome.GetError(), Aws::Http::HttpResponseCode::FORBIDDEN)) {
+        refused = true;
+        return true;
+    }
+    error = "failed to delete '" + key + "': " + std::string(outcome.GetError().GetMessage().c_str())
+        + S3Util::triedFor(waited);
+    return false;
+}
+
+bool Abr::S3BlockStore::copyKey(const std::string &from, const std::string &to, bool &found, std::string &error)
+{
+    found = false;
+    Aws::S3::Model::CopyObjectRequest request;
+    request.SetBucket(m_params.bucket);
+    request.SetKey(to);
+    request.SetCopySource(Aws::Http::URI::URLEncodePath((m_params.bucket + "/" + from).c_str()));
+    Aws::S3::Model::CopyObjectOutcome outcome;
+    std::chrono::milliseconds waited{0};
+    const AttemptResult result = m_params.retry->run([&] {
+        outcome = m_params.client->CopyObject(request);
+        return attemptResult(outcome);
+    }, nullptr, &waited);
+    if (result != AttemptResult::Done) {
+        if (isStatus(outcome.GetError(), Aws::Http::HttpResponseCode::NOT_FOUND)) {
+            return true;
+        }
+        error = "failed to copy '" + from + "' to '" + to + "': "
+            + std::string(outcome.GetError().GetMessage().c_str()) + S3Util::triedFor(waited);
+        return false;
+    }
+    found = true;
+    return true;
+}
+
+bool Abr::S3BlockStore::listBlocks(const BlockVisitor &visit, std::string &error)
+{
+    // The keys of the blocks come after every other key of the store, whose names start with a dot
+    return ready(error) && listKeys(m_params.store + "/", m_params.store + "/0", visit, error);
+}
+
+bool Abr::S3BlockStore::listHidden(const BlockVisitor &visit, std::string &error)
+{
+    bool versions = false;
+    bool goOn = true;
+    const BlockVisitor counted = [&](const BlockEntry &entry) { return goOn = visit(entry); };
+    // Blocks that were copied aside are looked for in every bucket: it may have got its versions later
+    if (!ready(error) || !keepsVersions(versions, error)
+        || !listKeys(m_params.store + "/" + STORE_TRASH_FOLDER + "/", "", counted, error)) {
+        return false;
+    }
+    if (!versions || !goOn) {
+        return true;
+    }
+
+    // A block is hidden where the newest version of its key is a delete marker. Its size is that of the newest
+    // version below the marker, which a listing gives in the same answer unless the answer ends between the two.
+    const std::string folder = m_params.store + "/";
+    std::map<std::string, uint64_t> sizes;
+    std::vector<KeyVersion> markers;
+    return listVersions(folder, folder + "0", [&](const KeyVersion &version) {
+        if (version.marker && version.latest) {
+            markers.push_back(version);
+        } else if (!version.marker) {
+            sizes.emplace(version.key, version.size);
+        }
+        return true;
+    }, error, [&] {
+        for (const KeyVersion &marker : markers) {
+            BlockEntry entry;
+            if (!blockOfKey(folder, marker.key.c_str(), entry.name)) {
+                continue;
+            }
+            const auto size = sizes.find(marker.key);
+            entry.size = size == sizes.end() ? 0 : size->second;
+            entry.time = marker.time;
+            if (!visit(entry)) {
+                return false;
+            }
+        }
+        markers.clear();
+        sizes.clear();
+        return true;
+    });
+}
+
+bool Abr::S3BlockStore::hide(const BlockName &name, std::string &error)
+{
+    bool versions = false;
+    if (!ready(error) || !keepsVersions(versions, error)) {
+        return false;
+    }
+    const std::string key = keyOf(name);
+    bool refused = false;
+    if (!versions) {
+        // The copy tells the time the block was hidden at, and keeps what the storage knows of the object
+        bool found = false;
+        if (!copyKey(key, sideKey(STORE_TRASH_FOLDER, name), found, error)) {
+            return false;
+        }
+        if (!found) {
+            return true;
+        }
+    }
+    // Where the bucket keeps versions this leaves a delete marker, and every version stays
+    return deleteKey(key, "", refused, error);
+}
+
+bool Abr::S3BlockStore::putBack(const BlockName &name, bool &back, std::string &error)
+{
+    back = false;
+    bool versions = false;
+    BlockState stored;
+    if (!ready(error) || !keepsVersions(versions, error) || !ask(name, stored, error)) {
+        return false;
+    }
+    const std::string key = keyOf(name);
+    const std::string aside = sideKey(STORE_TRASH_FOLDER, name);
+    bool refused = false;
+
+    // A copy that was set aside goes back unless a writer stored the block again, and is removed either way
+    bool found = false;
+    if (stored.stored) {
+        return deleteKey(aside, "", refused, error);
+    }
+    if (!copyKey(aside, key, found, error)) {
+        return false;
+    }
+    if (found) {
+        back = true;
+        return deleteKey(aside, "", refused, error);
+    }
+    if (!versions) {
+        return true;
+    }
+
+    // The block is there again once no delete marker lies on its versions
+    std::vector<KeyVersion> entries;
+    if (!versionsOf(key, entries, error)) {
+        return false;
+    }
+    const bool hasData = std::any_of(entries.begin(), entries.end(), [](const KeyVersion &e) { return !e.marker; });
+    if (!hasData) {
+        return true;
+    }
+    for (const KeyVersion &entry : entries) {
+        if (entry.marker && !deleteKey(key, entry.id, refused, error)) {
+            return false;
+        }
+        back = back || entry.marker;
+    }
+    return true;
+}
+
+bool Abr::S3BlockStore::purge(const BlockName &name, bool &gone, bool &held, std::string &error)
+{
+    gone = false;
+    held = false;
+    bool versions = false;
+    if (!ready(error) || !keepsVersions(versions, error)) {
+        return false;
+    }
+    const std::string key = keyOf(name);
+    const std::string aside = sideKey(STORE_TRASH_FOLDER, name);
+    bool refused = false;
+
+    // The copy that was set aside, where there is one
+    BlockState copy;
+    if (!askKey(aside, copy, error)) {
+        return false;
+    }
+    if (copy.stored) {
+        if (!removeWithVersions(aside, versions, error)) {
+            return false;
+        }
+        gone = true;
+    }
+    if (!versions) {
+        return true;
+    }
+
+    std::vector<KeyVersion> entries;
+    if (!versionsOf(key, entries, error)) {
+        return false;
+    }
+    // A key whose newest version is data was stored again, and is no hidden block
+    const bool hidden = std::any_of(entries.begin(), entries.end(),
+                                    [](const KeyVersion &e) { return e.marker && e.latest; });
+    if (!hidden) {
+        return true;
+    }
+    // The data goes first: if a version is held, the markers stay, and the block stays hidden
+    for (const KeyVersion &entry : entries) {
+        if (entry.marker) {
+            continue;
+        }
+        if (!deleteKey(key, entry.id, refused, error)) {
+            return false;
+        }
+        if (refused) {
+            held = true;
+            gone = false;
+            return true;
+        }
+    }
+    for (const KeyVersion &entry : entries) {
+        if (entry.marker && !deleteKey(key, entry.id, refused, error)) {
+            return false;
+        }
+    }
+    gone = true;
+    return true;
+}
+
+bool Abr::S3BlockStore::removeWithVersions(const std::string &key, bool versions, std::string &error)
+{
+    bool refused = false;
+    if (!versions) {
+        return deleteKey(key, "", refused, error);
+    }
+    std::vector<KeyVersion> entries;
+    if (!versionsOf(key, entries, error)) {
+        return false;
+    }
+    for (const KeyVersion &entry : entries) {
+        if (!deleteKey(key, entry.id, refused, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Abr::S3BlockStore::noteDamaged(const BlockName &name, bool damaged, std::string &error)
+{
+    bool versions = false;
+    if (!ready(error) || !keepsVersions(versions, error)) {
+        return false;
+    }
+    const std::string key = sideKey(STORE_DAMAGED_FOLDER, name);
+    if (!damaged) {
+        return removeWithVersions(key, versions, error);
+    }
+    return send(key, "", 0, false, false, error) != Sent::FAILED;
+}
+
+bool Abr::S3BlockStore::listDamaged(const std::function<bool(const BlockName &)> &visit, std::string &error)
+{
+    return ready(error)
+        && listKeys(m_params.store + "/" + STORE_DAMAGED_FOLDER + "/", "",
+                    [&](const BlockEntry &entry) { return visit(entry.name); }, error);
+}
+
+bool Abr::S3BlockStore::raiseCounter(uint64_t &counter, std::string &error)
+{
+    bool versions = false;
+    if (!ready(error) || !keepsVersions(versions, error) || !readCounter(counter, error)) {
+        return false;
+    }
+    ++counter;
+    const std::string text = std::to_string(counter) + "\n";
+    const std::string key = m_params.store + "/" + STORE_COUNTER_NAME;
+    if (send(key, text.data(), text.size(), false, false, error) == Sent::FAILED) {
+        return false;
+    }
+    if (!versions) {
+        return true;
+    }
+    // The values before this one are of no use to anyone
+    std::vector<KeyVersion> entries;
+    if (!versionsOf(key, entries, error)) {
+        return false;
+    }
+    bool refused = false;
+    for (const KeyVersion &entry : entries) {
+        if (!entry.latest && !deleteKey(key, entry.id, refused, error)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 Abr::S3BlockStoreParams Abr::S3RepositoryIo::paramsFor(const std::string &store)

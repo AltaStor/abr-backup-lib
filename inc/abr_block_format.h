@@ -18,6 +18,7 @@ namespace Abr
     const char *const STORE_FILE_NAME = ".store.abrs";
     const char *const STORE_COUNTER_NAME = ".counter";
     const char *const STORE_TRASH_FOLDER = ".trash";
+    const char *const STORE_DAMAGED_FOLDER = ".damaged";
     const char *const BLOCKS_FOLDER = ".blocks";
 
     const char *const BLOCK_SIGNATURE = "abrb";

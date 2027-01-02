@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 #include <atomic>
+#include <functional>
 #include <vector>
 #include <string>
 #include <memory>
@@ -267,6 +268,105 @@ namespace Abr
         std::string owner; // ID of the server that makes it, if it has one
     };
 
+    // What is done to a block store as a whole, by whoever owns it
+    enum class StoreTask {
+        COLLECT, // removes the blocks that no backup names: hides them, and deletes those that were hidden before
+        CHECK,   // compares what the backups name with what is stored, without a read of any block
+        VERIFY   // also reads every stored block and compares it with its name; one that fails is hidden
+    };
+
+    struct StoreTaskParams
+    {
+        StoreTask task = StoreTask::CHECK;
+
+        std::string store; // folder of the block store, from the top of the repository
+
+        // How long a block stays after it was stored before it is hidden, and how long a hidden one stays before it
+        // is deleted. A backup that is being written names its blocks only at its end, and this is its time.
+        int64_t waitingSeconds = 24 * 3600;
+
+        bool reportOnly = false; // tells what it would do and changes nothing
+
+        uint32_t threads = 8;
+
+        int64_t now = 0; // the time to go by, in seconds since 1970 by the clock of the storage; 0 for the clock here
+
+        std::function<bool()> stopRequested;
+
+        // Told after each block that a task reads: how many are read, and how many there are
+        std::function<void(uint64_t, uint64_t)> progress;
+    };
+
+    // A block that a backup names and that is missing or damaged
+    struct StoreBlockProblem
+    {
+        std::string block; // its name, in hex
+
+        std::string reason;
+
+        std::vector<std::string> backups; // the first few backups that name it, by their paths
+
+        uint64_t backupCount = 0; // how many name it
+    };
+
+    struct StoreReport
+    {
+        uint64_t backups = 0; // backups that name the store
+
+        uint64_t namedBlocks = 0; // different blocks they name
+
+        // What the store held when the task went over it
+        uint64_t storedBlocks = 0;
+        uint64_t storedBytes = 0;
+
+        // Of these, the blocks that no backup names. The young ones among them stay for now.
+        uint64_t unnamedBlocks = 0;
+        uint64_t unnamedBytes = 0;
+
+        uint64_t hiddenBefore = 0; // blocks that were hidden when the task started
+
+        // What the task did, or with reportOnly would have done
+        uint64_t hiddenBlocks = 0;
+        uint64_t hiddenBytes = 0;
+        uint64_t purgedBlocks = 0;
+        uint64_t purgedBytes = 0;
+        uint64_t putBackBlocks = 0;
+
+        uint64_t heldBlocks = 0; // hidden blocks that the storage keeps under a lock, and that stay hidden
+
+        uint64_t leftovers = 0; // unfinished files of killed writers that were removed
+
+        uint64_t counter = 0; // the counter of the store after the task
+
+        // Blocks that a backup names and the store does not hold, and blocks that are not what their names say.
+        // The lists hold the first hundred of each.
+        uint64_t missingBlocks = 0;
+        std::vector<StoreBlockProblem> missing;
+        uint64_t damagedBlocks = 0;
+        std::vector<StoreBlockProblem> damaged;
+
+        // Backups below the folder of the store whose indexes could not be read, each with the reason.
+        // Such a backup may name any block, so a task that meets one hides and deletes nothing.
+        std::vector<std::string> unreadBackups;
+        bool removalsSkipped = false;
+    };
+
+    // What came of taking the new blocks of a session into their store
+    struct AcceptedBlocks
+    {
+        // Blocks that went into the store
+        uint64_t movedBlocks = 0;
+        uint64_t movedBytes = 0;
+
+        uint64_t storedBlocks = 0; // blocks that the store held already, whose copies were dropped
+
+        uint64_t leftovers = 0; // unfinished files of the writer that were removed
+
+        // Files that are not the blocks of their names, each with the reason.
+        // When there is one, no block of the session went into the store.
+        std::vector<std::string> refused;
+    };
+
     //
     // Interface of a backup manager
     //
@@ -351,6 +451,24 @@ namespace Abr
         // The chain can be deleted afterwards.
         virtual bool mergeBackups(const std::string & /*path*/, const std::string & /*newest*/,
                                   const std::string & /*name*/, const std::string & /*key*/, BackupInfo &)
+        {
+            return false;
+        }
+
+        // Takes the blocks that the writers of a session left beside their indexes into the store, for the owner of
+        // the store, see BackupInfo::blocksBesideIndex. Each block is read and compared with its name first, which
+        // needs the key of an encrypted store, and no block goes in if one fails. session is the folder of the
+        // indexes, from the top of the repository. Storage in which every writer writes into the store has nothing to
+        // take.
+        virtual bool acceptBlocks(const std::string & /*store*/, const std::string & /*session*/,
+                                  const std::string & /*key*/, uint32_t /*threads*/, AcceptedBlocks &)
+        {
+            return false;
+        }
+
+        // Removes the unused blocks of a store of format version 2, or checks the store, see StoreTask.
+        // Only the owner of a store runs it, and not while a backup writes into the store.
+        virtual bool runStoreTask(const StoreTaskParams &, const std::string & /*key*/, StoreReport &)
         {
             return false;
         }

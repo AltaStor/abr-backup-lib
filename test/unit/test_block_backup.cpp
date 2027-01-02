@@ -400,24 +400,146 @@ TEST_P(BlockBackupTest, AWriterThatSharesTheRepositoryLeavesItsBlocksBesideItsIn
     ASSERT_TRUE(result.done);
     EXPECT_EQ(result.newBlocks, 6u) << "two of the eight are in the store";
 
+    Abr::AcceptedBlocks accepted;
     if (GetParam().s3) {
         EXPECT_EQ(readChain({kSecond}), image) << "on S3 every writer writes into the store";
+        ASSERT_TRUE(manager->acceptBlocks(storePath, kSecond, secret(), 2, accepted));
+        EXPECT_EQ(accepted.movedBlocks + accepted.storedBlocks, 0u) << "and the owner has nothing to take";
         return;
     }
-    size_t beside = 0;
-    for (const auto &each : std::filesystem::recursive_directory_iterator(folder.path() / kSecond / ".blocks")) {
+    const auto beside = [&](const std::string &session) {
+        std::vector<std::filesystem::path> files;
+        std::error_code ec;
+        for (std::filesystem::recursive_directory_iterator each(folder.path() / session / ".blocks", ec), end;
+             !ec && each != end; each.increment(ec)) {
+            if (each->is_regular_file()) {
+                files.push_back(each->path());
+            }
+        }
+        return files;
+    };
+    const auto inStore = [&](const std::filesystem::path &file) {
+        const std::string name = file.filename().string();
+        return std::filesystem::exists(folder.path() / storePath / name.substr(0, 2) / name.substr(2, 2) / name);
+    };
+    const auto files = beside(kSecond);
+    ASSERT_EQ(files.size(), 6u);
+    for (const auto &file : files) {
+        EXPECT_FALSE(inStore(file));
+    }
+
+    // What the owner of the store does after a session: each block is checked and goes into the store
+    ASSERT_TRUE(manager->acceptBlocks(storePath, kSecond, secret(), 2, accepted));
+    EXPECT_TRUE(accepted.refused.empty());
+    EXPECT_EQ(accepted.movedBlocks, 6u);
+    EXPECT_GT(accepted.movedBytes, 0u);
+    EXPECT_EQ(accepted.storedBlocks, 0u);
+    for (const auto &file : files) {
+        EXPECT_TRUE(inStore(file));
+    }
+    EXPECT_FALSE(std::filesystem::exists(folder.path() / kSecond / ".blocks"));
+    EXPECT_EQ(readChain({kSecond}), image);
+
+    // A second call finds nothing left to take
+    ASSERT_TRUE(manager->acceptBlocks(storePath, kSecond, secret(), 2, accepted));
+    EXPECT_EQ(accepted.movedBlocks + accepted.storedBlocks, 0u);
+}
+
+TEST_P(BlockBackupTest, ABlockOfASessionThatIsNotWhatItsNameSaysKeepsAllOfThemOut)
+{
+    if (GetParam().s3) {
+        GTEST_SKIP() << "in a bucket every writer writes into the store";
+    }
+    const Bytes image = diskImage();
+    Abr::BackupInfo info = infoFor(image.size(), "", false);
+    info.blocksBesideIndex = true;
+    ASSERT_TRUE(write(kFirst, info, image, {{0, image.size()}}).done);
+
+    const std::filesystem::path blocksFolder = folder.path() / kFirst / ".blocks";
+    std::vector<std::filesystem::path> files;
+    for (const auto &each : std::filesystem::recursive_directory_iterator(blocksFolder)) {
         if (each.is_regular_file()) {
-            const std::string name = each.path().filename().string();
-            const auto place = folder.path() / storePath / name.substr(0, 2) / name.substr(2, 2) / name;
-            EXPECT_FALSE(std::filesystem::exists(place));
-            // What the owner of the store does with them after a session
-            std::filesystem::create_directories(place.parent_path());
-            std::filesystem::copy_file(each.path(), place);
-            ++beside;
+            files.push_back(each.path());
         }
     }
-    EXPECT_EQ(beside, 6u);
+    ASSERT_EQ(files.size(), 8u);
+
+    // One block with a changed byte, a file that is no block, and a file the writer did not finish
+    const std::string victim = std::filesystem::relative(files[3], folder.path()).generic_string();
+    const Bytes good = fileBytes(victim);
+    Bytes changed = good;
+    changed[changed.size() / 2] ^= 0x10;
+    plant(victim, changed);
+    plant(kFirst + "/.blocks/aa/notes.txt", bt::text(20, 1));
+    plant(victim + ".77aa-1.tmp", bt::text(20, 2));
+
+    Abr::AcceptedBlocks accepted;
+    ASSERT_TRUE(manager->acceptBlocks(storePath, kFirst, secret(), 3, accepted));
+    ASSERT_EQ(accepted.refused.size(), 2u);
+    const std::string both = accepted.refused[0] + "\n" + accepted.refused[1];
+    EXPECT_NE(both.find(files[3].filename().string() + ": "), std::string::npos) << both;
+    EXPECT_NE(both.find("aa/notes.txt: it has no name of a block"), std::string::npos) << both;
+    EXPECT_EQ(accepted.movedBlocks, 0u);
+    EXPECT_EQ(accepted.leftovers, 1u);
+    for (const auto &file : files) {
+        EXPECT_TRUE(std::filesystem::exists(file)) << "no block of the session went into the store";
+    }
+
+    // Put right, the session goes in whole
+    plant(victim, good);
+    erase(kFirst + "/.blocks/aa/notes.txt");
+    ASSERT_TRUE(manager->acceptBlocks(storePath, kFirst, secret(), 3, accepted));
+    EXPECT_TRUE(accepted.refused.empty());
+    EXPECT_EQ(accepted.movedBlocks, 8u);
+    EXPECT_EQ(readChain({kFirst}), image);
+}
+
+TEST_P(BlockBackupTest, ABlockThatTwoSessionsWroteGoesIntoTheStoreOnce)
+{
+    if (GetParam().s3) {
+        GTEST_SKIP() << "in a bucket every writer writes into the store";
+    }
+    const Bytes image = diskImage();
+    Abr::BackupInfo info = infoFor(image.size(), "", false);
+    info.blocksBesideIndex = true;
+    const Result first = write(kFirst, info, image, {{0, image.size()}});
+    const Result second = write(kSecond, info, image, {{0, image.size()}});
+    ASSERT_TRUE(first.done && second.done);
+    EXPECT_EQ(second.newBlocks, 8u) << "a session does not see the blocks of another";
+
+    Abr::AcceptedBlocks accepted;
+    ASSERT_TRUE(manager->acceptBlocks(storePath, kFirst, secret(), 2, accepted));
+    EXPECT_EQ(accepted.movedBlocks, 8u);
+    ASSERT_TRUE(manager->acceptBlocks(storePath, kSecond, secret(), 2, accepted));
+    EXPECT_TRUE(accepted.refused.empty());
+    EXPECT_EQ(accepted.movedBlocks, 0u);
+    EXPECT_EQ(accepted.storedBlocks, 8u);
+    EXPECT_FALSE(std::filesystem::exists(folder.path() / kSecond / ".blocks"));
+    EXPECT_EQ(readChain({kFirst}), image);
     EXPECT_EQ(readChain({kSecond}), image);
+}
+
+TEST_P(BlockBackupTest, TheBlocksOfASessionAreCheckedWithTheKeyOfTheStore)
+{
+    if (GetParam().s3 || !GetParam().encrypted) {
+        GTEST_SKIP() << "only a name of an encrypted store in a folder takes a key to compute";
+    }
+    const Bytes image = diskImage();
+    Abr::BackupInfo info = infoFor(image.size(), "", false);
+    info.blocksBesideIndex = true;
+    ASSERT_TRUE(write(kFirst, info, image, {{0, image.size()}}).done);
+
+    ut::CerrCapture cerr;
+    Abr::AcceptedBlocks accepted;
+    EXPECT_FALSE(manager->acceptBlocks(storePath, kFirst, "", 2, accepted));
+    EXPECT_TRUE(cerr.contains("only with the key")) << cerr.text();
+    EXPECT_FALSE(manager->acceptBlocks(storePath, kFirst, "another passphrase", 2, accepted));
+    EXPECT_TRUE(cerr.contains("not the one of the block store")) << cerr.text();
+    EXPECT_TRUE(std::filesystem::exists(folder.path() / kFirst / ".blocks"));
+
+    ASSERT_TRUE(manager->acceptBlocks(storePath, kFirst, secret(), 2, accepted));
+    EXPECT_EQ(accepted.movedBlocks, 8u);
+    EXPECT_EQ(readChain({kFirst}), image);
 }
 
 TEST_P(BlockBackupTest, ManyBackupsAtRandomComeBackAsTheDiskWas)
@@ -576,13 +698,13 @@ TEST_P(BlockBackupTest, AChainThatIsBrokenOrANameThatIsTakenIsNotMerged)
 TEST_P(BlockBackupTest, AStoreThatTheManagerMakesTakesBackups)
 {
     Abr::BlockStoreParams params;
-    params.folder = "other";
+    params.folder = "job/vm";
     params.blockSize = 128 * 1024;
     params.owner = "server-1";
     std::string store;
     ASSERT_TRUE(manager->createBlockStore(params, secret(), store));
-    EXPECT_EQ(store.compare(0, 14, "other/.blocks/"), 0) << store;
-    EXPECT_EQ(store.size(), 14u + 36) << store;
+    EXPECT_EQ(store.compare(0, 15, "job/vm/.blocks/"), 0) << store;
+    EXPECT_EQ(store.size(), 15u + 36) << store;
 
     const Bytes image = diskImage();
     Abr::BackupInfo info = infoFor(image.size(), "", false);
@@ -592,7 +714,12 @@ TEST_P(BlockBackupTest, AStoreThatTheManagerMakesTakesBackups)
     EXPECT_EQ(result.info.blockSize, 128u * 1024);
     EXPECT_EQ(readChain({kFirst}), image);
 
+    // A backup names a store of its own folder or of one above it, where whoever removes blocks looks for backups
     ut::CerrCapture cerr;
+    const Result outside = write("job/other/session-1", info, image, {{0, image.size()}});
+    EXPECT_FALSE(outside.created);
+    EXPECT_TRUE(cerr.contains("does not lie in the folder .blocks")) << cerr.text();
+
     params.blockSize = 100000;
     EXPECT_FALSE(manager->createBlockStore(params, secret(), store));
     EXPECT_TRUE(cerr.contains("block size")) << cerr.text();

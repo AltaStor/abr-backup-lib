@@ -38,6 +38,10 @@ namespace Abr
         // Reads and checks the header alone, which is all getInfo() needs
         bool readInfo(const std::string &path, const std::string &name);
 
+        // The same two, for a caller that tells of a failure in its own way
+        bool open(const std::string &path, const std::string &name, const std::string &key, std::string &error);
+        bool readInfo(const std::string &path, const std::string &name, std::string &error);
+
         void setImmutability(ImmutabilityMode mode, int days, int64_t until)
         {
             m_info.m_immutabilityMode = mode;

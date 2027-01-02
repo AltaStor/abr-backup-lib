@@ -52,6 +52,8 @@ add_executable(abr_unit_tests
     test_s3_block_store.cpp
     test_block_restore.cpp
     test_block_backup.cpp
+    test_block_store_owner.cpp
+    test_block_collector.cpp
 )
 
 target_include_directories(abr_unit_tests

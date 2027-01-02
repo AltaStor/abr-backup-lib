@@ -209,6 +209,16 @@ namespace
             error = "a path of its block store that does not end in the ID of the store";
             return false;
         }
+        // The store lies in the folder .blocks of the folder of the index or of one above it. So every index that
+        // names a store lies below one folder, where whoever removes unused blocks finds all of them.
+        const std::vector<std::string> storeParts = splitPath(info.store);
+        const size_t steps = storeParts.size() - 2;
+        if (storeParts.size() < 2 || storeParts[steps] != Abr::BLOCKS_FOLDER
+            || std::any_of(storeParts.begin(), storeParts.begin() + steps,
+                           [](const std::string &part) { return part != ".."; })) {
+            error = "a block store that does not lie in the folder .blocks of its folder or of one above it";
+            return false;
+        }
 
         if (info.kind == Abr::INDEX_INCREMENTAL) {
             if (!Abr::isHeaderPath(info.parent)) {

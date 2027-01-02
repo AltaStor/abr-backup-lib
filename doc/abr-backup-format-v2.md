@@ -9,10 +9,10 @@ Version 1.0, one index and one data file per backup, is described in [abr-backup
 It stays readable for good, and a repository can hold backups of both versions.
 
 The library has the blocks, the store description, the index and the block stores on files and on S3 of version 2,
-with tests that pin their layouts, makes stores, writes and reads backups of this version, and merges a chain into
-a full.
-It does not yet remove blocks, hold them under Object Lock or fall back to an older version of a block: this
-description comes first, and the code follows it.
+with tests that pin their layouts, makes stores, writes and reads backups of this version, merges a chain into
+a full, takes the blocks of a session into their store, removes the blocks that no backup names and checks a store.
+It does not yet hold blocks under Object Lock or fall back to an older version of a block: this description comes
+first, and the code follows it.
 
 ## Contents
 
@@ -45,6 +45,7 @@ description comes first, and the code follows it.
   - [Merging a chain](#merging-a-chain)
 - [Reading a backup](#reading-a-backup)
 - [Removing blocks](#removing-blocks)
+- [Checking a store](#checking-a-store)
 - [Immutability (S3 Object Lock)](#immutability-s3-object-lock)
 - [Limitations and compatibility notes](#limitations-and-compatibility-notes)
 - [Source references](#source-references)
@@ -73,7 +74,8 @@ A full that was made by merging the indexes of a chain, without a read of any da
 
 A repository is a local folder (`file` backend) or an S3 bucket (`s3` backend), as in version 1.
 The format fixes the layout of a store and how an index names its store and its parent.
-Where indexes and stores lie in the repository is up to the caller.
+A store lies in a folder `.blocks`, and the backups that use it lie in the folder of that `.blocks` or below it.
+Everything else about where backups and stores lie is up to the caller.
 This is the layout a backup server uses:
 
 ```text
@@ -261,12 +263,16 @@ A reader refuses a store whose folder name is not the text form of `store_id`.
   A listing of the keys after `<store>/0`, or one per first hex digit, returns blocks and nothing else, whatever a later
   version adds to a store.
 - A pass over all blocks on S3 lists without a delimiter, 1,000 keys per request, and not folder by folder.
+- On the file backend a writer leaves a file that ends in `.tmp` beside a block until the block is whole.
+  Such a file is no block, and one that a killed writer left is removed with the unused blocks.
 
 ### .counter
 
-The counter of the store counts the runs that hid blocks, see [Removing blocks](#removing-blocks).
+The counter of the store tells writers that blocks were hidden, see [Removing blocks](#removing-blocks).
+Whoever hides blocks adds one to it before the first block and once more after the last, so that a writer that ends
+meanwhile and one that ends later both learn of it.
 It is a decimal number in ASCII digits followed by a line feed, and a store without the file has the counter `0`.
-Only what removes blocks writes it.
+Only what hides blocks writes it.
 
 ### Hidden blocks
 
@@ -280,7 +286,17 @@ For a writer a hidden block is not stored.
 | File backend | Renamed to `<store>/.trash/3f/a9/<name>` | Renamed back | The file is deleted |
 
 `.trash` has the folder levels of the store.
-The moment a block was hidden is the time the storage gives for the delete marker or for the object in `.trash`.
+The moment a block was hidden is the time the storage gives for the delete marker or for the object in `.trash`;
+on the file backend the file gets that time when it is renamed.
+A bucket that does not tell whether it keeps versions is treated as one without them, which loses nothing where it
+keeps them after all, and a block in `.trash` is looked for in every bucket.
+
+### Damaged blocks
+
+A block that turned out not to be the block of its name is hidden as well, and noted: an empty object
+`<store>/.damaged/3f/a9/<name>`.
+The note keeps the block from being put back, so the next backup of its content stores it again.
+It goes when the block was stored again, or with the purge of the hidden block.
 
 ### New blocks of a session
 
@@ -290,6 +306,19 @@ folder level, or with two, `.blocks/3f/a9/<name>`, when it has many blocks to wr
 Whoever owns the store then decodes and checks each of these blocks and moves it into the store.
 The levels are not a part of the format: a block is taken by its file name, 64 hex digits, wherever it lies below
 `.blocks`, and files with other names are not blocks.
+
+The owner takes the blocks of a session in this order:
+
+1. Read every file below `.blocks`, decode it and compare it with its name, which needs the key of an encrypted store.
+   If one is not the block of its name, or has no name of a block, none of them goes into the store.
+   Files that end in `.tmp` are what the writer did not finish, and are removed.
+2. Flush the blocks, as a writer of the store does before it names a block.
+3. Rename each block to its place in the store.
+   A name that the store has already is left as it is, and the copy of the session is removed.
+4. Remove the folder `.blocks` of the session.
+
+Until then the backups of the session cannot be read, since their blocks are not in the store.
+A run that was broken off is run again, and goes on where it stopped.
 
 ## Keys
 
@@ -387,6 +416,12 @@ for the first time, as on an import.
 They may start with parts `..` and hold none after their first other part, of which there is at least one.
 No part is empty or `.`, and none holds a backslash or a control character.
 A reader resolves them in the repository it has opened and refuses a path that leaves it.
+
+`store` is any number of parts `..`, then `.blocks`, then the ID of the store, and nothing else.
+So the store lies in the folder `.blocks` of the folder of the index or of one above it, and every index that names
+a store lies below the folder that holds its `.blocks`.
+Whoever removes blocks relies on that to find all of them.
+Writers and readers refuse an index with another path.
 
 With the layout above, an index in `<job>/<VM>/<session>` has the store `../../.blocks/<store ID>`, or
 `../../../.blocks/<store ID>` for a common store, and the parent `../<session of the parent>/<name>`.
@@ -621,18 +656,47 @@ the other unused blocks.
 ## Removing blocks
 
 Blocks are not removed with a backup.
-Whoever owns a store removes what no backup names, in two steps:
+Whoever owns a store removes what no backup names, in runs of three steps:
 
-1. **Mark.** Read every index in the repository that names the store, and collect the names in use.
-2. **Hide.** Hide every block that no index names and that is older than a waiting time, and raise `.counter`.
-3. **Purge**, not before the waiting time has passed again: read all indexes once more.
-   A hidden block that an index names now is put back.
-   The others are deleted for good.
+1. **Mark.** List every backup below the folder that holds the `.blocks` folder of the store, read the index of each
+   one that names the store, and collect the names in use.
+   Indexes of version 1 and of other stores name nothing here.
+2. **Purge.** A hidden block that an index names now is put back, unless it is noted as
+   [damaged](#damaged-blocks).
+   A hidden block that no index names and that has been hidden for the waiting time is deleted for good.
+   So is the hidden copy of a block that was stored again meanwhile.
+   A block that the storage holds under a lock stays hidden until a later run.
+3. **Hide.** Every stored block that no index names and that was stored longer ago than the waiting time is hidden,
+   with `.counter` raised before and after.
 
-The format only fixes what these steps leave in the store, see [Hidden blocks](#hidden-blocks) and
-[.counter](#counter).
+A block is deleted one run after it was hidden at the earliest, and not before the waiting time has passed again.
+The waiting time, a day by default, is what a backup has to name the blocks it stored or relied on: blocks are in no
+index while their backup is written.
+
+An index that cannot be read may name any block.
+A run that meets one below the folder puts blocks back and hides and deletes none, until the index is repaired or
+removed.
+
+The format only fixes what these steps leave in the store, see [Hidden blocks](#hidden-blocks),
+[Damaged blocks](#damaged-blocks) and [.counter](#counter).
 Blocks are not hidden while a writer runs on the store.
-The counter tells a writer that they were, so that it does not rely on a block that was hidden under it.
+The counter tells a writer that they were, so that it does not rely on a block that was hidden under it, and a block
+that a backup came to name all the same is put back by the next run.
+
+## Checking a store
+
+A store is checked as a whole, against the backups that name it:
+
+- **Without a read of the blocks.** The names in the indexes are compared with a listing of the store.
+  A named block that is not stored is missing, a hidden one included, and a stored object that is shorter than a block
+  header or longer than the largest block of the store is damaged.
+  This needs no key.
+- **With a read of every block.** Each stored block is also read, decoded and compared with its name, which needs the
+  key of an encrypted store.
+  A block that fails is hidden and noted as damaged, with the counter raised as for any hidden block.
+
+Both tell, for each block they find missing or damaged, the backups that name it.
+A single backup is checked by reading the blocks its index names.
 
 ## Immutability (S3 Object Lock)
 
@@ -681,6 +745,8 @@ A held block can be hidden, since a delete marker deletes no version, and is pur
 - [src/block_backup.cpp](../src/block_backup.cpp): the writer, which stores blocks on several threads
 - [src/block_chain.cpp](../src/block_chain.cpp): a chain opened from its newest backup, the merged full, and the
   making of a store
+- [src/block_collector.cpp](../src/block_collector.cpp): the removal of blocks that no backup names, the checks
+  of a store, and the blocks of a session on their way into the store
 - [src/open_store.cpp](../src/open_store.cpp): a store with its keys, derived once for a whole run
 - [src/block_crypto.cpp](../src/block_crypto.cpp): the OpenSSL calls behind them
 - [test/unit/test_block_format.cpp](../test/unit/test_block_format.cpp): tests that pin the binary layouts

@@ -5,7 +5,9 @@
 //
 #pragma once
 
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "block_store.h"
 #include "repository_io.h"
@@ -62,8 +64,70 @@ namespace Abr
         bool get(const BlockName &name, size_t maxLength, std::vector<uint8_t> &object, bool &found,
                  std::string &error) override;
 
+        // A block is hidden by a delete marker where the bucket keeps versions, and by a copy into the folder
+        // .trash of the store elsewhere. Every version of a purged block is deleted.
+        bool listBlocks(const BlockVisitor &visit, std::string &error) override;
+
+        bool listHidden(const BlockVisitor &visit, std::string &error) override;
+
+        bool hide(const BlockName &name, std::string &error) override;
+
+        bool putBack(const BlockName &name, bool &back, std::string &error) override;
+
+        bool purge(const BlockName &name, bool &gone, bool &held, std::string &error) override;
+
+        bool noteDamaged(const BlockName &name, bool damaged, std::string &error) override;
+
+        bool listDamaged(const std::function<bool(const BlockName &)> &visit, std::string &error) override;
+
+        bool raiseCounter(uint64_t &counter, std::string &error) override;
+
     private:
         enum class Sent { STORED, NAME_TAKEN, FAILED };
+
+        // One version of a key, or a delete marker on it
+        struct KeyVersion
+        {
+            std::string key;
+            std::string id;
+            bool marker = false;
+            bool latest = false;
+            int64_t time = 0;
+            uint64_t size = 0;
+        };
+
+        bool ready(std::string &error) const;
+
+        // What the storage tells about a key without a read of the object
+        bool askKey(const std::string &key, BlockState &state, std::string &error);
+
+        // The key of a hidden block or of the note of a damaged one, in a folder of the store
+        std::string sideKey(const char *folder, const BlockName &name) const;
+
+        // Whether the bucket keeps the versions of its objects, which is asked once
+        bool keepsVersions(bool &versions, std::string &error);
+
+        // Visits the blocks whose keys lie below a folder and after a key
+        bool listKeys(const std::string &folder, const std::string &after, const BlockVisitor &visit,
+                      std::string &error);
+
+        // Visits the versions and the delete markers of the keys with a prefix, after a key
+        // pageDone is called after the entries of each answer of the storage, in which the versions of all its keys
+        // come before their markers. The pass ends early when it returns false.
+        bool listVersions(const std::string &prefix, const std::string &after,
+                          const std::function<bool(const KeyVersion &)> &visit, std::string &error,
+                          const std::function<bool()> &pageDone = nullptr);
+
+        bool versionsOf(const std::string &key, std::vector<KeyVersion> &versions, std::string &error);
+
+        // Deletes a key, or one version of it. refused tells a version that the storage holds under a lock.
+        bool deleteKey(const std::string &key, const std::string &versionId, bool &refused, std::string &error);
+
+        // Copies an object inside the bucket. found is false when there is none to copy.
+        bool copyKey(const std::string &from, const std::string &to, bool &found, std::string &error);
+
+        // Deletes a key with every version it has
+        bool removeWithVersions(const std::string &key, bool versions, std::string &error);
 
         // Sends one object. With onlyIfAbsent the storage takes it only for a key that is not stored.
         Sent send(const std::string &key, const void *object, size_t length, bool onlyIfAbsent, bool withEncoding,
@@ -79,6 +143,9 @@ namespace Abr
 
         // Set when the store was given a path that may not stand in a bucket; every call fails with it then
         std::string m_problem;
+
+        std::mutex m_versionsLock;
+        int m_versions = -1; // whether the bucket keeps versions: not asked yet, no, yes
 
         friend bool createS3BlockStore(const S3BlockStoreParams &, const StoreDescription &, std::string &);
         friend class S3RepositoryIo;

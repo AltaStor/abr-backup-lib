@@ -81,13 +81,41 @@ namespace Abr
         bool get(const BlockName &name, size_t maxLength, std::vector<uint8_t> &object, bool &found,
                  std::string &error) override;
 
+        bool listBlocks(const BlockVisitor &visit, std::string &error) override;
+
+        bool listHidden(const BlockVisitor &visit, std::string &error) override;
+
+        bool hide(const BlockName &name, std::string &error) override;
+
+        bool putBack(const BlockName &name, bool &back, std::string &error) override;
+
+        bool purge(const BlockName &name, bool &gone, bool &held, std::string &error) override;
+
+        bool noteDamaged(const BlockName &name, bool damaged, std::string &error) override;
+
+        bool listDamaged(const std::function<bool(const BlockName &)> &visit, std::string &error) override;
+
+        bool raiseCounter(uint64_t &counter, std::string &error) override;
+
+        bool acceptFrom(const std::string &session, size_t maxLength, uint32_t threads, const BlockCheck &check,
+                        AcceptedBlocks &result, std::string &error) override;
+
+        bool removeLeftovers(int64_t before, uint64_t &removed, std::string &error) override;
+
     private:
         // The places a block may lie at: in the store, and in the folder of the session with one folder level or two
         std::vector<std::filesystem::path> placesOf(const BlockName &name) const;
 
+        // Where a hidden block lies, and the note of a damaged one: in a folder of the store, in the levels of its name
+        std::filesystem::path sidePlace(const char *folder, const BlockName &name) const;
+
+        // Whether this is the store as its owner has it, and not as a session does
+        bool ownsStore(std::string &error) const;
+
         // Makes a folder for new blocks unless this store has made or seen it
         bool haveFolder(const std::filesystem::path &folder, std::string &error);
 
+        std::string m_repository;
         std::filesystem::path m_store;
         std::filesystem::path m_sessionBlocks; // empty without a session
 

@@ -48,6 +48,11 @@ namespace Abr
         bool mergeBackups(const std::string &path, const std::string &newest, const std::string &name,
                           const std::string &key, BackupInfo &info) override;
 
+        bool runStoreTask(const StoreTaskParams &params, const std::string &key, StoreReport &report) override;
+
+        bool acceptBlocks(const std::string &store, const std::string &session, const std::string &key,
+                          uint32_t threads, AcceptedBlocks &result) override;
+
     private:
         // What backups of format version 2 are read and written with
         std::unique_ptr<IRepositoryIo> m_io;

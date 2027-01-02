@@ -47,6 +47,7 @@
 
 #include "block_backup.h"
 #include "block_chain.h"
+#include "block_collector.h"
 #include "block_restore.h"
 #include "s3_block_store.h"
 #include "s3_util.h"
@@ -1920,6 +1921,28 @@ bool Abr::S3BackupManager::createBlockStore(const BlockStoreParams &params, cons
     std::string error;
     if (!makeBlockStore(*m_io, params, key, store, error)) {
         std::cerr << "Error: the block store cannot be made: " << error << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool Abr::S3BackupManager::acceptBlocks(const std::string &store, const std::string &session,
+                                        const std::string &key, uint32_t threads, AcceptedBlocks &result)
+{
+    std::string error;
+    if (!acceptSessionBlocks(*m_io, *m_stores, store, session, key, threads, result, error)) {
+        std::cerr << "Error: the blocks of '" << session << "' cannot be taken into the block store '" << store
+                  << "': " << error << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool Abr::S3BackupManager::runStoreTask(const StoreTaskParams &params, const std::string &key, StoreReport &report)
+{
+    std::string error;
+    if (!Abr::runStoreTask(shared_from_this(), *m_io, *m_stores, params, key, report, error)) {
+        std::cerr << "Error: the block store '" << params.store << "': " << error << std::endl;
         return false;
     }
     return true;

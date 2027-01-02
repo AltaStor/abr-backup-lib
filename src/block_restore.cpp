@@ -81,22 +81,26 @@ bool Abr::BlockRestore::takeInfo(std::string &error)
 
 bool Abr::BlockRestore::readInfo(const std::string &path, const std::string &name)
 {
-    // The name may come with folders of its own, and the paths in the index start from the last of them
-    splitPlace(join_backup_path(path, name), m_path, m_name);
-
-    std::vector<uint8_t> start(INDEX_FILE_HEADER_SIZE);
     std::string error;
-    IndexScanner scanner;
-    if (!readStart(start, error) || !scanner.begin(start.data(), nullptr, error)) {
-        std::cerr << "Failed to read the index of '" << join_backup_path(path, name) << "': " << error << std::endl;
-        return false;
-    }
-    m_index = scanner.info();
-    if (!takeInfo(error)) {
+    if (!readInfo(path, name, error)) {
         std::cerr << "Failed to read the index of '" << join_backup_path(path, name) << "': " << error << std::endl;
         return false;
     }
     return true;
+}
+
+bool Abr::BlockRestore::readInfo(const std::string &path, const std::string &name, std::string &error)
+{
+    // The name may come with folders of its own, and the paths in the index start from the last of them
+    splitPlace(join_backup_path(path, name), m_path, m_name);
+
+    std::vector<uint8_t> start(INDEX_FILE_HEADER_SIZE);
+    IndexScanner scanner;
+    if (!readStart(start, error) || !scanner.begin(start.data(), nullptr, error)) {
+        return false;
+    }
+    m_index = scanner.info();
+    return takeInfo(error);
 }
 
 bool Abr::BlockRestore::openStore(const std::string &key, std::string &error)
@@ -170,9 +174,19 @@ bool Abr::BlockRestore::readRecords(const std::vector<uint8_t> &start, std::stri
 
 bool Abr::BlockRestore::open(const std::string &path, const std::string &name, const std::string &key)
 {
+    std::string error;
+    if (!open(path, name, key, error)) {
+        std::cerr << "Failed to open the index of '" << join_backup_path(path, name) << "': " << error << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool Abr::BlockRestore::open(const std::string &path, const std::string &name, const std::string &key,
+                             std::string &error)
+{
     splitPlace(join_backup_path(path, name), m_path, m_name);
 
-    std::string error;
     std::vector<uint8_t> start(kFirstPiece);
     IndexScanner header;
     bool opened = readStart(start, error) && header.begin(start.data(), nullptr, error);
@@ -181,11 +195,9 @@ bool Abr::BlockRestore::open(const std::string &path, const std::string &name, c
         opened = takeInfo(error) && openStore(key, error) && readRecords(start, error);
     }
     if (!opened) {
-        std::cerr << "Failed to open the index of '" << join_backup_path(path, name) << "': " << error << std::endl;
         close();
-        return false;
     }
-    return true;
+    return opened;
 }
 
 bool Abr::BlockRestore::getDataRanges(std::vector<Range> &ranges)

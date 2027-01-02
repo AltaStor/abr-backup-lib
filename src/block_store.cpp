@@ -30,6 +30,21 @@ bool Abr::isRepositoryPath(const std::string &path)
     return true;
 }
 
+bool Abr::storeScope(const std::string &store, std::string &scope)
+{
+    const size_t id = store.rfind('/');
+    if (!isRepositoryPath(store) || id == std::string::npos) {
+        return false;
+    }
+    const std::string above = store.substr(0, id);
+    const size_t blocks = above.rfind('/');
+    if (above.substr(blocks == std::string::npos ? 0 : blocks + 1) != BLOCKS_FOLDER) {
+        return false;
+    }
+    scope = blocks == std::string::npos ? std::string() : above.substr(0, blocks);
+    return true;
+}
+
 bool Abr::parseStoreCounter(const uint8_t *text, size_t length, uint64_t &counter)
 {
     size_t digits = 0;

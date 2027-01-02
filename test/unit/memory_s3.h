@@ -16,7 +16,9 @@
 #include <aws/core/http/HttpClientFactory.h>
 #include <aws/core/http/standard/StandardHttpRequest.h>
 #include <aws/core/http/standard/StandardHttpResponse.h>
+#include <aws/core/utils/DateTime.h>
 #include <aws/core/utils/HashingUtils.h>
+#include <aws/core/utils/StringUtils.h>
 #include <aws/core/utils/memory/AWSMemory.h>
 
 #include "crc32c/crc32c.h"
@@ -103,6 +105,16 @@ namespace ut
         // Keeps no SHA-256 of an object that was written with one
         bool forgetsSha256 = false;
 
+        // The clock of the storage in seconds since 1970, which a test moves on. Every version gets its time from it.
+        int64_t now = 1800000000;
+
+        // Does not tell whether the bucket keeps versions, as a storage that lacks the request
+        bool hidesVersioning = false;
+
+        // How many copies inside the bucket and how many deletions arrived
+        int copies = 0;
+        int deletions = 0;
+
         // How many writes of whole objects arrived for each key, refused ones included
         std::map<std::string, int> puts;
 
@@ -145,6 +157,25 @@ namespace ut
             m_objects.at(key).back().held = true;
         }
 
+        // Whether an object is there for a reader: stored, and not behind a delete marker
+        bool has(const std::string &key) const
+        {
+            const auto object = m_objects.find(key);
+            return object != m_objects.end() && !object->second.back().deleteMarker;
+        }
+
+        // The keys below a prefix that a reader finds
+        std::vector<std::string> keysBelow(const std::string &prefix) const
+        {
+            std::vector<std::string> keys;
+            for (const auto &object : m_objects) {
+                if (object.first.compare(0, prefix.size(), prefix) == 0 && !object.second.back().deleteMarker) {
+                    keys.push_back(object.first);
+                }
+            }
+            return keys;
+        }
+
         size_t versionsOf(const std::string &key) const
         {
             const auto object = m_objects.find(key);
@@ -172,6 +203,21 @@ namespace ut
                 } else if (method == HttpMethod::HTTP_GET && query.count("uploads")) {
                     response->SetResponseCode(HttpResponseCode::OK);
                     writeBody(*response, "<ListMultipartUploadsResult/>");
+                } else if (method == HttpMethod::HTTP_GET && query.count("versioning")) {
+                    if (hidesVersioning) {
+                        fail(*response, HttpResponseCode::NOT_IMPLEMENTED, "NotImplemented");
+                    } else {
+                        response->SetResponseCode(HttpResponseCode::OK);
+                        writeBody(*response, std::string("<VersioningConfiguration>")
+                                                 + (versioned ? "<Status>Enabled</Status>" : "")
+                                                 + "</VersioningConfiguration>");
+                    }
+                } else if (method == HttpMethod::HTTP_GET && query.count("versions")) {
+                    const auto value = [&](const char *name) {
+                        const auto found = query.find(name);
+                        return found == query.end() ? std::string() : std::string(found->second.c_str());
+                    };
+                    listVersions(value("prefix"), value("key-marker"), *response);
                 } else if (method == HttpMethod::HTTP_GET && query.count("list-type")) {
                     const auto value = [&](const char *name) {
                         const auto found = query.find(name);
@@ -195,6 +241,8 @@ namespace ut
             } else if (method == HttpMethod::HTTP_POST && query.count("uploadId") && refusedCompletions > 0) {
                 --refusedCompletions;
                 fail(*response, HttpResponseCode::SERVICE_UNAVAILABLE, "SlowDown");
+            } else if (method == HttpMethod::HTTP_PUT && query.empty() && request->HasHeader("x-amz-copy-source")) {
+                copy(key, *request, *response);
             } else if (method == HttpMethod::HTTP_PUT && query.empty()) {
                 put(key, *request, *response);
             } else if (method == HttpMethod::HTTP_PUT && query.count("uploadId")) {
@@ -228,6 +276,7 @@ namespace ut
             } else if ((method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD) && query.empty()) {
                 get(key, *request, *response);
             } else if (method == HttpMethod::HTTP_DELETE) {
+                ++deletions;
                 const auto versionId = query.find("versionId");
                 remove(key, versionId == query.end() ? "" : versionId->second.c_str(), *response);
             } else {
@@ -247,7 +296,14 @@ namespace ut
             bool crcOfWholeObject = false;
             Aws::String sha256; // as the write gave it, in Base64
             std::map<std::string, std::string> metadata; // by name, without the x-amz-meta- before it
+            int64_t modified = 0; // by the clock of the storage
         };
+
+        // A moment as a listing writes it
+        static std::string timeText(int64_t seconds)
+        {
+            return Aws::Utils::DateTime(seconds * 1000).ToGmtString(Aws::Utils::DateFormat::ISO_8601).c_str();
+        }
 
         // What the pending upload of a key holds so far
         struct Upload
@@ -363,6 +419,64 @@ namespace ut
                 versions.clear();
             }
             versions.push_back({ versioned ? "v" + std::to_string(++m_lastId) : "", body, deleteMarker });
+            versions.back().modified = now;
+        }
+
+        // A copy inside the bucket takes the newest version of an object with what the storage keeps of it
+        void copy(const std::string &key, const Request &request, Response &response)
+        {
+            ++copies;
+            const std::string source = Aws::Utils::StringUtils::URLDecode(
+                request.GetHeaderValue("x-amz-copy-source").c_str()).c_str();
+            const std::string from = source.substr(source.find('/', 1) + 1);
+            const auto object = m_objects.find(from);
+            if (object == m_objects.end() || object->second.back().deleteMarker) {
+                fail(response, Aws::Http::HttpResponseCode::NOT_FOUND, "NoSuchKey");
+                return;
+            }
+            const Version original = object->second.back();
+            add(key, original.body, false);
+            Version &version = m_objects[key].back();
+            version.sha256 = original.sha256;
+            version.crc32c = original.crc32c;
+            version.crcOfWholeObject = original.crcOfWholeObject;
+            version.metadata = original.metadata;
+            response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+            writeBody(response, "<CopyObjectResult><ETag>\"copy\"</ETag></CopyObjectResult>");
+        }
+
+        // Every version and delete marker of the keys with a prefix, the newest of a key first. An answer ends
+        // between two keys, after as many keys as a listing gives at once.
+        void listVersions(const std::string &prefix, const std::string &after, Response &response)
+        {
+            ++listings;
+            std::string entries;
+            std::string last;
+            size_t given = 0;
+            for (const auto &object : m_objects) {
+                if (object.first.compare(0, prefix.size(), prefix) != 0 || (!after.empty() && object.first <= after)) {
+                    continue;
+                }
+                if (given == listedAtOnce) {
+                    entries += "<IsTruncated>true</IsTruncated><NextKeyMarker>" + last + "</NextKeyMarker>";
+                    break;
+                }
+                const auto &versions = object.second;
+                for (size_t i = versions.size(); i-- > 0;) {
+                    const Version &version = versions[i];
+                    const std::string element = version.deleteMarker ? "DeleteMarker" : "Version";
+                    entries += "<" + element + "><Key>" + object.first + "</Key><VersionId>"
+                        + (version.id.empty() ? "null" : version.id) + "</VersionId><IsLatest>"
+                        + (i + 1 == versions.size() ? "true" : "false") + "</IsLatest><LastModified>"
+                        + timeText(version.modified) + "</LastModified>"
+                        + (version.deleteMarker ? "" : "<Size>" + std::to_string(version.body.size()) + "</Size>")
+                        + "</" + element + ">";
+                }
+                last = object.first;
+                ++given;
+            }
+            response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+            writeBody(response, "<ListVersionsResult>" + entries + "</ListVersionsResult>");
         }
 
         // A write of a whole object: taken only for a free name when it asks for that, and only with data that
@@ -486,7 +600,9 @@ namespace ut
                         + "</NextContinuationToken>";
                     break;
                 }
-                contents += "<Contents><Key>" + object.first + "</Key></Contents>";
+                contents += "<Contents><Key>" + object.first + "</Key><LastModified>"
+                    + timeText(object.second.back().modified) + "</LastModified><Size>"
+                    + std::to_string(object.second.back().body.size()) + "</Size></Contents>";
                 last = object.first;
                 ++given;
             }

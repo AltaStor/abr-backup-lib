@@ -6,9 +6,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
+#include "abr_backup.h"
 #include "abr_block_format.h"
 #include "block_codec.h"
 #include "store_description.h"
@@ -31,6 +33,23 @@ namespace Abr
         int level = 0;
         uint32_t encoding = 0;
     };
+
+    // A block as a pass over a store meets it
+    struct BlockEntry
+    {
+        BlockName name = {};
+
+        uint64_t size = 0; // size of the object
+
+        // When the storage got the block, or when it was hidden, in seconds since 1970 by the clock of the storage
+        int64_t time = 0;
+    };
+
+    // Takes the blocks of a pass, one call at a time. A pass ends early when it returns false.
+    using BlockVisitor = std::function<bool(const BlockEntry &)>;
+
+    // Tells whether an object is the block of a name, with the reason when it is not. Several threads call it at once.
+    using BlockCheck = std::function<bool(const BlockName &, const std::vector<uint8_t> &, std::string &)>;
 
     enum class BlockWrite {
         WRITTEN,       // the store took the object
@@ -79,11 +98,76 @@ namespace Abr
         // An object longer than maxLength is no block of the store and fails the call.
         virtual bool get(const BlockName &name, size_t maxLength, std::vector<uint8_t> &object, bool &found,
                          std::string &error) = 0;
+
+        //
+        // What only the owner of a store does: the passes over it, and the removal of blocks in two steps.
+        // A store that a writer has for its session refuses these calls.
+        //
+
+        // Visits every stored block, in no order that is promised. Hidden blocks are left out.
+        virtual bool listBlocks(const BlockVisitor &, std::string &error) { return notForThisStore(error); }
+
+        // Visits every hidden block, with the time it was hidden at
+        virtual bool listHidden(const BlockVisitor &, std::string &error) { return notForThisStore(error); }
+
+        // Hides a stored block: a writer finds it no longer, and it can be put back. A name that is not stored stays
+        // so; a bucket with versions may keep a mark of the call, which goes with a purge of the name.
+        virtual bool hide(const BlockName &, std::string &error) { return notForThisStore(error); }
+
+        // Puts a hidden block back. back is false when there was nothing to put back: the name is stored again, or
+        // no hidden block has it.
+        virtual bool putBack(const BlockName &, bool &, std::string &error) { return notForThisStore(error); }
+
+        // Deletes a hidden block for good. gone is false for a block that is left as it is: one that the storage
+        // keeps under a lock, which held tells, and one whose name is stored again.
+        virtual bool purge(const BlockName &, bool &, bool &, std::string &error) { return notForThisStore(error); }
+
+        // Notes beside the blocks that the block of a name turned out to be damaged, and takes the note back.
+        // A damaged block is hidden as well, and whoever puts hidden blocks back leaves it where it is.
+        virtual bool noteDamaged(const BlockName &, bool, std::string &error) { return notForThisStore(error); }
+
+        // Visits the names that are noted as damaged
+        virtual bool listDamaged(const std::function<bool(const BlockName &)> &, std::string &error)
+        {
+            return notForThisStore(error);
+        }
+
+        // Takes the blocks that a writer left in the folder .blocks of its session into the store. Each is given to
+        // check first, which tells whether an object is the block of its name, and none goes in if one fails.
+        // A store that every writer writes into has nothing to take.
+        virtual bool acceptFrom(const std::string &, size_t, uint32_t, const BlockCheck &, AcceptedBlocks &result,
+                                std::string &)
+        {
+            result = AcceptedBlocks();
+            return true;
+        }
+
+        // Adds one to the counter of the store, which tells writers that blocks are being hidden
+        virtual bool raiseCounter(uint64_t &, std::string &error) { return notForThisStore(error); }
+
+        // Removes the unfinished files that writers left in the store before a moment, which a writer that is
+        // killed cannot do itself. removed gets their number.
+        virtual bool removeLeftovers(int64_t, uint64_t &removed, std::string &)
+        {
+            removed = 0;
+            return true;
+        }
+
+    protected:
+        static bool notForThisStore(std::string &error)
+        {
+            error = "only the owner of a block store goes over its blocks and removes them";
+            return false;
+        }
     };
 
     // Whether a path may name a folder inside of a repository: parts joined with '/', none of them empty, a step up
     // or a step nowhere, and none with a backslash or a control character
     bool isRepositoryPath(const std::string &path);
+
+    // The folder whose backups may name a store: the one that holds the folder .blocks the store lies in.
+    // Empty for a store at the top of the repository. False for a store that lies in no folder .blocks.
+    bool storeScope(const std::string &store, std::string &scope);
 
     // The number a counter file holds: decimal digits and one line feed. False for anything else.
     bool parseStoreCounter(const uint8_t *text, size_t length, uint64_t &counter);
