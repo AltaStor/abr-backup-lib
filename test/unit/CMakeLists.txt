@@ -44,6 +44,10 @@ add_executable(abr_unit_tests
     test_retry.cpp
     test_s3_part_plan.cpp
     test_s3_backup_manager.cpp
+    test_block_format.cpp
+    test_block_codec.cpp
+    test_store_description.cpp
+    test_index2.cpp
 )
 
 target_include_directories(abr_unit_tests
@@ -66,6 +70,8 @@ target_link_libraries(abr_unit_tests
         # itself.
         ${CRC32C_LINK_TARGET}
         OpenSSL::Crypto
+        # The tests of format version 2 make Zstd frames of their own to compare with
+        ${ZSTD_LINK_TARGET}
 )
 
 include(GoogleTest)
