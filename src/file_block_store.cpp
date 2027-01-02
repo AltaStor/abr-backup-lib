@@ -727,3 +727,9 @@ std::shared_ptr<Abr::IBlockStore> Abr::FileRepositoryIo::openBlockStore(const st
     params.session = session;
     return std::make_shared<FileBlockStore>(params);
 }
+
+bool Abr::FileRepositoryIo::createBlockStore(const std::string &store, const StoreDescription &description,
+                                             std::string &error)
+{
+    return createFileBlockStore(m_repository, store, description, error);
+}

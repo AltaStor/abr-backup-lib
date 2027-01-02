@@ -154,6 +154,11 @@ namespace Abr
 
         bool readIndexDigest(const std::string &path, const std::string &name, std::string &digest) override;
 
+        bool createBlockStore(const BlockStoreParams &params, const std::string &key, std::string &store) override;
+
+        bool mergeBackups(const std::string &path, const std::string &newest, const std::string &name,
+                          const std::string &key, BackupInfo &info) override;
+
         bool updateRetention(const std::string &path, const std::string &name,
                      ImmutabilityMode mode, int days) override;
 

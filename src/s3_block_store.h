@@ -107,6 +107,9 @@ namespace Abr
         // Every writer of a bucket writes into the store, so the session has no folder of its own for blocks
         std::shared_ptr<IBlockStore> openBlockStore(const std::string &store, const std::string &session) override;
 
+        bool createBlockStore(const std::string &store, const StoreDescription &description,
+                              std::string &error) override;
+
     private:
         S3BlockStoreParams paramsFor(const std::string &store);
 

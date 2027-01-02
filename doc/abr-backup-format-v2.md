@@ -9,9 +9,10 @@ Version 1.0, one index and one data file per backup, is described in [abr-backup
 It stays readable for good, and a repository can hold backups of both versions.
 
 The library has the blocks, the store description, the index and the block stores on files and on S3 of version 2,
-with tests that pin their layouts, and writes and reads backups of this version.
-It does not yet remove blocks, hold them under Object Lock, make a merged full or fall back to an older version of a
-block: this description comes first, and the code follows it.
+with tests that pin their layouts, makes stores, writes and reads backups of this version, and merges a chain into
+a full.
+It does not yet remove blocks, hold them under Object Lock or fall back to an older version of a block: this
+description comes first, and the code follows it.
 
 ## Contents
 
@@ -41,6 +42,7 @@ block: this description comes first, and the code follows it.
   - [Blocks on S3](#blocks-on-s3)
   - [Blocks on the file backend](#blocks-on-the-file-backend)
   - [Commit](#commit)
+  - [Merging a chain](#merging-a-chain)
 - [Reading a backup](#reading-a-backup)
 - [Removing blocks](#removing-blocks)
 - [Immutability (S3 Object Lock)](#immutability-s3-object-lock)
@@ -220,6 +222,11 @@ blocks is kept anywhere.
 ### Store description (.store.abrs)
 
 512 bytes, written once when the store is made and never changed.
+A store is made in the folder `.blocks` of the folder it is for, which is that of a job, or the top of the repository
+for a common store.
+Whoever makes a store draws its ID at random and writes the description as the first object of the folder
+`<store ID>`: on S3 with `If-None-Match: *`, on the file backend flushed and then given its name, which fails if
+the name is taken.
 All integers are little-endian, with natural alignment.
 
 | Offset | Size | Field | Description |
@@ -568,6 +575,26 @@ A backup becomes visible atomically, through its index:
    On the file backend the index is written as `<name>.abri.tmp`, flushed, renamed to `<name>.abri`, and its folder is
    flushed, as in version 1.
 
+### Merging a chain
+
+A merged full is made from the newest backup of a chain, and may lie in another folder than that backup:
+
+1. Open the chain from that backup down to its full, by the rules under [Parent](#parent), and unwrap the key of an
+   encrypted store.
+2. Read `.counter`.
+3. Take for every block of the disk the record of the newest index that has one, and leave out the records of
+   zeros.
+4. Fill in the header as that of the newest backup, with `kind` `2`, `new_blocks` and `new_stored_size` of zero,
+   `store` and `parent` relative to the folder of the new index, and the digest of the newest backup in
+   `parent_digest`.
+5. Read `.counter` again.
+   If it was raised, ask the store for every block the records name, and fail if one is gone.
+6. Write the index as a backup does, and fail if the name is taken.
+
+No block is read, written or flushed, and the chain is left as it is.
+Once the merged full is there, the backups of the chain can be removed, and the blocks that only they name go with
+the other unused blocks.
+
 ## Reading a backup
 
 1. Read the first 4096 bytes of `<name>.abri`.
@@ -652,6 +679,8 @@ A held block can be hidden, since a delete marker deletes no version, and is pur
 - [src/block_restore.cpp](../src/block_restore.cpp): the reader of a backup, which the chain reader works with as it
   does with one of version 1
 - [src/block_backup.cpp](../src/block_backup.cpp): the writer, which stores blocks on several threads
+- [src/block_chain.cpp](../src/block_chain.cpp): a chain opened from its newest backup, the merged full, and the
+  making of a store
 - [src/open_store.cpp](../src/open_store.cpp): a store with its keys, derived once for a whole run
 - [src/block_crypto.cpp](../src/block_crypto.cpp): the OpenSSL calls behind them
 - [test/unit/test_block_format.cpp](../test/unit/test_block_format.cpp): tests that pin the binary layouts

@@ -97,6 +97,7 @@ add_library(backuplib STATIC
     src/block_store.cpp
     src/open_store.cpp
     src/block_restore.cpp
+    src/block_chain.cpp
     src/block_backup.cpp
     src/file_block_store.cpp
     src/s3_block_store.cpp

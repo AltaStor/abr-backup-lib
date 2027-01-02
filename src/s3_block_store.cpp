@@ -493,3 +493,9 @@ std::shared_ptr<Abr::IBlockStore> Abr::S3RepositoryIo::openBlockStore(const std:
 {
     return std::make_shared<S3BlockStore>(paramsFor(store));
 }
+
+bool Abr::S3RepositoryIo::createBlockStore(const std::string &store, const StoreDescription &description,
+                                           std::string &error)
+{
+    return createS3BlockStore(paramsFor(store), description, error);
+}

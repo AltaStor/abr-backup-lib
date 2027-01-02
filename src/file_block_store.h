@@ -149,6 +149,9 @@ namespace Abr
 
         std::shared_ptr<IBlockStore> openBlockStore(const std::string &store, const std::string &session) override;
 
+        bool createBlockStore(const std::string &store, const StoreDescription &description,
+                              std::string &error) override;
+
     private:
         std::string m_repository;
     };

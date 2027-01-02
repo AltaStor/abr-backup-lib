@@ -6,8 +6,8 @@
 
 #include "block_backup.h"
 #include "backup_core.h"
+#include "block_chain.h"
 #include "block_crypto.h"
-#include "block_restore.h"
 
 #include <algorithm>
 #include <cstring>
@@ -15,19 +15,6 @@
 
 namespace
 {
-    // What an index says wrote it
-    const char *const kWriterName = "abr-backup-lib";
-
-    // A chain is as long as its jobs let it grow. One longer than this leads round in a circle.
-    const size_t kLongestChain = 10000;
-
-    void splitName(const std::string &place, std::string &path, std::string &name)
-    {
-        const size_t slash = place.rfind('/');
-        path = slash == std::string::npos ? "" : place.substr(0, slash);
-        name = slash == std::string::npos ? place : place.substr(slash + 1);
-    }
-
     // Holds one of the few places for threads that compute
     class CpuPlace
     {
@@ -58,8 +45,8 @@ Abr::BlockBackup::~BlockBackup()
 bool Abr::BlockBackup::create(const std::string &path, const std::string &name, const BackupInfo &info,
                               const std::string &key)
 {
-    m_path = path;
-    m_name = name;
+    // The name may come with folders of its own, and the paths in the index start from the last of them
+    splitPlace(join_backup_path(path, name), m_path, m_name);
     m_info = info;
 
     std::string error;
@@ -145,7 +132,7 @@ bool Abr::BlockBackup::prepare(const std::string &key, std::string &error)
     m_index.level = m_info.compression;
     memcpy(m_index.storeId, store.idBytes, sizeof(m_index.storeId));
     m_index.store = makeHeaderPath(m_path, m_info.store);
-    m_index.writer = kWriterName;
+    m_index.writer = INDEX_WRITER_NAME;
 
     m_info.formatVersion = INDEX_FILE_VERSION_2;
     m_info.blockSize = store.blockSize;
@@ -166,30 +153,8 @@ bool Abr::BlockBackup::prepare(const std::string &key, std::string &error)
 bool Abr::BlockBackup::readParents(const std::string &key, std::string &error)
 {
     std::vector<std::unique_ptr<BlockRestore>> chain; // the newest first
-    std::string place = m_info.parent;
-    while (true) {
-        std::string path;
-        std::string name;
-        splitName(place, path, name);
-        auto backup = std::make_unique<BlockRestore>(m_manager, m_io, m_stores);
-        if (!backup->open(path, name, key)) {
-            error = "the chain it continues cannot be read";
-            return false;
-        }
-        std::string reason;
-        if (!chain.empty() && !chain.back()->buildsOn(*backup, reason)) {
-            error = "the chain it continues is broken at '" + place + "': " + reason;
-            return false;
-        }
-        chain.push_back(std::move(backup));
-        if (chain.back()->index().kind != INDEX_INCREMENTAL) {
-            break;
-        }
-        place = chain.back()->getInfo().parent;
-        if (chain.size() > kLongestChain) {
-            error = "the chain it continues has no beginning";
-            return false;
-        }
+    if (!openBlockChain(m_manager, m_io, m_stores, m_info.parent, key, chain, error)) {
+        return false;
     }
 
     // The backup before this one has to be of the same disk in the same store, also for a full backup, which
@@ -207,11 +172,7 @@ bool Abr::BlockBackup::readParents(const std::string &key, std::string &error)
         m_index.parent = makeHeaderPath(m_path, m_info.parent);
     }
 
-    std::vector<const std::vector<BlockRecord> *> records;
-    for (auto each = chain.rbegin(); each != chain.rend(); ++each) {
-        records.push_back(&(*each)->records());
-    }
-    mergeChain(records, m_known);
+    mergeBlockChain(chain, m_known);
     return true;
 }
 
@@ -504,31 +465,14 @@ bool Abr::BlockBackup::stopThreads()
 
 bool Abr::BlockBackup::checkReused(std::string &error)
 {
-    uint64_t counter = 0;
-    if (!m_blocks->readCounter(counter, error)) {
-        return false;
-    }
-    if (counter == m_counter) {
-        return true;
-    }
-    // Blocks were hidden while this backup ran, and it may rely on one of them
+    std::vector<BlockName> names;
     for (const Made &made : m_made) {
-        if (!made.reused) {
-            continue;
-        }
-        BlockName name;
-        std::copy(std::begin(made.record.name), std::end(made.record.name), name.begin());
-        BlockState state;
-        if (!m_blocks->ask(name, state, error)) {
-            return false;
-        }
-        if (!state.stored) {
-            error = "blocks were removed from the store while it was written, and it needs one of them: "
-                + blockNameText(name);
-            return false;
+        if (made.reused) {
+            names.emplace_back();
+            std::copy(std::begin(made.record.name), std::end(made.record.name), names.back().begin());
         }
     }
-    return true;
+    return checkStillStored(*m_blocks, m_counter, names, error);
 }
 
 bool Abr::BlockBackup::commit(std::string &error)
@@ -556,6 +500,11 @@ bool Abr::BlockBackup::commit(std::string &error)
                                                 : blockLength(m_index.imageSize, m_index.blockSize, record.number());
     }
     m_info.stored_data_size = m_newStoredSize;
+    m_info.newBlocks = m_newBlocks;
+    // A full backup names no parent, whatever it was given to find its blocks with
+    if (!m_info.incremental) {
+        m_info.parent.clear();
+    }
 
     std::vector<uint8_t> file;
     std::string digest;

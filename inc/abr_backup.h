@@ -88,7 +88,15 @@ namespace Abr
 
         // Path and name of the backup that an incremental builds on. A full backup may be given one as well: blocks
         // that did not change since are then known to be stored, and the full still stands on its own.
+        // A backup that was written or opened names here what its index names: the parent of an incremental,
+        // and the newest backup of the chain that a merged full was made from.
         std::string parent;
+
+        bool merged; // a full backup that was made from the indexes of a chain
+
+        // How many blocks the writer of the backup put into the store, whose size is stored_data_size.
+        // The other blocks of the backup were stored before.
+        uint64_t newBlocks;
 
         // A writer that shares the repository leaves its new blocks in the folder .blocks beside the index, for
         // the owner of the store to check and move in. Without it the writer puts them into the store.
@@ -245,6 +253,20 @@ namespace Abr
         int m_immutabilityDays = 0; // how long new backups are retained, in days
     };
 
+    // What a new block store of format version 2 is made with
+    struct BlockStoreParams
+    {
+        // The folder the store is for, from the top of the repository: that of a job, or nothing for the top.
+        // The store is made in its folder .blocks, which no listing enters, in a folder that is named by its ID.
+        std::string folder;
+
+        uint32_t blockSize = 0; // one of the sizes a store may have, from 64 KiB to 4 MiB
+
+        bool common = false; // shared by jobs, and not the store of one
+
+        std::string owner; // ID of the server that makes it, if it has one
+    };
+
     //
     // Interface of a backup manager
     //
@@ -314,6 +336,23 @@ namespace Abr
         virtual MetaDataPresence metaDataPresence(const std::string &, const std::string &)
         {
             return MetaDataPresence::UNKNOWN;
+        }
+
+        // Makes a block store for backups of format version 2, an encrypted one when there is a key.
+        // store gets its folder from the top of the repository, which is what BackupInfo::store takes.
+        virtual bool createBlockStore(const BlockStoreParams &, const std::string & /*key*/, std::string & /*store*/)
+        {
+            return false;
+        }
+
+        // Writes a full backup that holds what a chain of format version 2 adds up to.
+        // It is made from the indexes alone: no block is read or written.
+        // newest is the last backup of the chain, which names the others, and info gets what the new one says of itself.
+        // The chain can be deleted afterwards.
+        virtual bool mergeBackups(const std::string & /*path*/, const std::string & /*newest*/,
+                                  const std::string & /*name*/, const std::string & /*key*/, BackupInfo &)
+        {
+            return false;
         }
 
         // Changes the immutability a stored backup is already held under to the

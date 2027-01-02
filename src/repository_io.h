@@ -40,5 +40,9 @@ namespace Abr
         // blocks beside its index for the owner of the store, where the repository works that way, and empty for
         // a writer that owns the store and for a reader.
         virtual std::shared_ptr<IBlockStore> openBlockStore(const std::string &store, const std::string &session) = 0;
+
+        // Makes the store in a folder that has none
+        virtual bool createBlockStore(const std::string &store, const StoreDescription &description,
+                                      std::string &error) = 0;
     };
 }

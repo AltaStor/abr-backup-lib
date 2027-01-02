@@ -35,6 +35,7 @@ namespace fs = std::filesystem;
 #include "abr_backup_format.h"
 #include "backup_core.h"
 #include "block_backup.h"
+#include "block_chain.h"
 #include "block_restore.h"
 #include "file_block_store.h"
 #include "file_util.h"
@@ -1247,3 +1248,25 @@ bool Abr::FileRestore::deleteFile(const std::string &fullName)
     return ret;
 }
 
+bool Abr::FileBackupManager::createBlockStore(const BlockStoreParams &params, const std::string &key,
+                                              std::string &store)
+{
+    std::string error;
+    if (!makeBlockStore(*m_io, params, key, store, error)) {
+        std::cerr << "Error: the block store cannot be made: " << error << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool Abr::FileBackupManager::mergeBackups(const std::string &path, const std::string &newest, const std::string &name,
+                                          const std::string &key, BackupInfo &info)
+{
+    std::string error;
+    if (!writeMergedFull(shared_from_this(), *m_io, *m_stores, join_backup_path(path, newest),
+                         join_backup_path(path, name), key, info, error)) {
+        std::cerr << "Error: '" << newest << "' cannot be merged into a full backup: " << error << std::endl;
+        return false;
+    }
+    return true;
+}

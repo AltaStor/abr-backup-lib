@@ -179,6 +179,8 @@ TEST_P(BlockBackupTest, AFullBackupComesBackAndStoresEachBlockOnce)
     EXPECT_EQ(result.info.orig_data_size, 8ull * kBlock + 4096);
     EXPECT_EQ(result.info.formatVersion, 2);
     EXPECT_EQ(result.info.blockSize, kBlock);
+    EXPECT_EQ(result.info.newBlocks, 8u);
+    EXPECT_FALSE(result.info.merged);
 
     const auto records = recordsOf(kFirst);
     EXPECT_EQ(records.size(), 9u);
@@ -204,6 +206,7 @@ TEST_P(BlockBackupTest, ASecondFullOfTheSameDiskStoresNothing)
     const Result known = writeFull(kThird, image, kFirst + "/disk");
     ASSERT_TRUE(known.done);
     EXPECT_EQ(known.newBlocks, 0u);
+    EXPECT_EQ(known.info.parent, "");
     ASSERT_TRUE(manager->deleteBackup(kFirst, "disk"));
     EXPECT_EQ(readChain({kThird}), image);
     EXPECT_EQ(open(kThird, "disk", secret())->getInfo().parent, "");
@@ -477,6 +480,122 @@ TEST_P(BlockBackupTest, FewBuffersAndThreadsWriteTheSame)
     ASSERT_TRUE(backup.finalizeBackup());
     EXPECT_FALSE(backup.finalizeBackup()) << "a backup ends once";
     EXPECT_EQ(readChain({kFirst}), image);
+}
+
+TEST_P(BlockBackupTest, ANameWithAFolderInItIsTheSameBackup)
+{
+    // The server gives the folder of the session with the name, as it lists them
+    const Bytes image = diskImage();
+    Bytes changed = image;
+    setBlock(changed, 4, bt::text(kBlock, 12));
+    std::shared_ptr<Abr::IBackup> backup;
+    Bytes data = image;
+    ASSERT_TRUE(manager->createBackup("job/vm", "session-1/disk", infoFor(image.size(), "", false), backup, secret()));
+    ASSERT_TRUE(backup->saveDataRange(data.data(), static_cast<uint32_t>(data.size()), 0));
+    ASSERT_TRUE(backup->finalizeBackup());
+    ASSERT_TRUE(writeIncremental(kSecond, changed, kFirst + "/disk", {4}).done);
+
+    for (const auto &[path, prefix] : std::vector<std::pair<std::string, std::string>>{
+             {"", "job/vm/"}, {"job", "vm/"}, {"job/vm", ""}}) {
+        std::vector<std::shared_ptr<Abr::IRestore>> chain;
+        for (const std::string &session : {std::string("session-1"), std::string("session-2")}) {
+            chain.emplace_back();
+            ASSERT_TRUE(manager->openBackup(path, prefix + session + "/disk", chain.back(), secret())) << path;
+        }
+        EXPECT_EQ(chain[1]->getInfo().parent, kFirst + "/disk");
+        EXPECT_EQ(chain[0]->getInfo().store, storePath);
+        Abr::ChainDecoder decoder;
+        ASSERT_TRUE(decoder.open(chain, {"1", "2"}));
+        Bytes read(image.size());
+        ASSERT_TRUE(decoder.read(0, static_cast<uint32_t>(read.size()), read.data()));
+        EXPECT_EQ(read, changed);
+        Abr::BackupInfo info = {};
+        EXPECT_TRUE(manager->readBackupInfo(path, prefix + "session-2/disk", info));
+        EXPECT_EQ(info.parent, kFirst + "/disk");
+    }
+}
+
+TEST_P(BlockBackupTest, AMergedFullStandsForItsChainAndStoresNothing)
+{
+    Bytes image = diskImage();
+    const Bytes first = image;
+    ASSERT_TRUE(writeFull(kFirst, image).done);
+    setBlock(image, 1, bt::text(kBlock, 12));
+    setBlock(image, 3, Bytes(kBlock, 0));
+    ASSERT_TRUE(writeIncremental(kSecond, image, kFirst + "/disk", {1, 3}).done);
+    setBlock(image, 2, bt::noise(kBlock, 50));
+    ASSERT_TRUE(writeIncremental(kThird, image, kSecond + "/disk", {2}).done);
+
+    Abr::BackupInfo info = {};
+    ASSERT_TRUE(manager->mergeBackups("job/vm", "session-3/disk", "merged/disk", secret(), info));
+    EXPECT_EQ(info.incremental, 0);
+    EXPECT_EQ(info.formatVersion, 2);
+    EXPECT_EQ(info.stored_data_size, 0u);
+    EXPECT_EQ(info.newBlocks, 0u);
+    EXPECT_EQ(info.orig_data_size, 8ull * kBlock + 4096);
+    EXPECT_TRUE(info.merged);
+    EXPECT_EQ(info.parent, kThird + "/disk");
+    const auto merged = open("job/vm/merged", "disk", secret());
+    ASSERT_TRUE(merged);
+    EXPECT_EQ(merged->getInfo().indexDigest, info.indexDigest);
+
+    // It needs none of the backups it was made from, and the next incremental builds on it
+    for (const std::string &path : {kFirst, kSecond, kThird}) {
+        ASSERT_TRUE(manager->deleteBackup(path, "disk"));
+    }
+    EXPECT_EQ(readChain({"job/vm/merged"}), image);
+    setBlock(image, 0, bt::noise(kBlock, 51));
+    ASSERT_TRUE(writeIncremental("job/vm/next", image, "job/vm/merged/disk", {0}).done);
+    EXPECT_EQ(readChain({"job/vm/merged", "job/vm/next"}), image);
+    EXPECT_NE(first, image);
+}
+
+TEST_P(BlockBackupTest, AChainThatIsBrokenOrANameThatIsTakenIsNotMerged)
+{
+    Bytes image = diskImage();
+    ASSERT_TRUE(writeFull(kFirst, image).done);
+    ASSERT_TRUE(writeIncremental(kSecond, image, kFirst + "/disk", {}).done);
+    Abr::BackupInfo info = {};
+    ut::CerrCapture cerr;
+    EXPECT_FALSE(manager->mergeBackups("", kSecond + "/disk", kFirst + "/disk", secret(), info));
+    EXPECT_TRUE(cerr.contains("exists")) << cerr.text();
+    EXPECT_FALSE(manager->mergeBackups("", kThird + "/disk", "merged", secret(), info));
+    if (GetParam().encrypted) {
+        EXPECT_FALSE(manager->mergeBackups("", kSecond + "/disk", "merged", "", info));
+        EXPECT_TRUE(cerr.contains("key")) << cerr.text();
+    }
+
+    // Another full backup in the place of the one the incremental was made from
+    ASSERT_TRUE(manager->deleteBackup(kFirst, "disk"));
+    setBlock(image, 0, bt::noise(kBlock, 60));
+    ASSERT_TRUE(writeFull(kFirst, image).done);
+    EXPECT_FALSE(manager->mergeBackups("", kSecond + "/disk", "merged", secret(), info));
+    EXPECT_TRUE(cerr.contains("another digest")) << cerr.text();
+}
+
+TEST_P(BlockBackupTest, AStoreThatTheManagerMakesTakesBackups)
+{
+    Abr::BlockStoreParams params;
+    params.folder = "other";
+    params.blockSize = 128 * 1024;
+    params.owner = "server-1";
+    std::string store;
+    ASSERT_TRUE(manager->createBlockStore(params, secret(), store));
+    EXPECT_EQ(store.compare(0, 14, "other/.blocks/"), 0) << store;
+    EXPECT_EQ(store.size(), 14u + 36) << store;
+
+    const Bytes image = diskImage();
+    Abr::BackupInfo info = infoFor(image.size(), "", false);
+    info.store = store;
+    const Result result = write(kFirst, info, image, {{0, image.size()}});
+    ASSERT_TRUE(result.done);
+    EXPECT_EQ(result.info.blockSize, 128u * 1024);
+    EXPECT_EQ(readChain({kFirst}), image);
+
+    ut::CerrCapture cerr;
+    params.blockSize = 100000;
+    EXPECT_FALSE(manager->createBlockStore(params, secret(), store));
+    EXPECT_TRUE(cerr.contains("block size")) << cerr.text();
 }
 
 // What only a storage that others write to has to be asked

@@ -6,6 +6,7 @@
 
 #include "block_restore.h"
 #include "backup_core.h"
+#include "block_chain.h"
 
 #include <algorithm>
 #include <cstring>
@@ -62,6 +63,8 @@ bool Abr::BlockRestore::takeInfo(std::string &error)
     m_info.incremental = m_index.kind == INDEX_INCREMENTAL ? 1 : 0;
     m_info.orig_data_size = m_index.origDataSize;
     m_info.stored_data_size = m_index.newStoredSize;
+    m_info.newBlocks = m_index.newBlocks;
+    m_info.merged = m_index.kind == INDEX_MERGED_FULL;
     // The field has no room for Zstd's fast levels, which are reported as the lowest of the others
     m_info.compression = static_cast<uint8_t>(m_index.level < 0 ? 1 : m_index.level);
 
@@ -78,8 +81,8 @@ bool Abr::BlockRestore::takeInfo(std::string &error)
 
 bool Abr::BlockRestore::readInfo(const std::string &path, const std::string &name)
 {
-    m_path = path;
-    m_name = name;
+    // The name may come with folders of its own, and the paths in the index start from the last of them
+    splitPlace(join_backup_path(path, name), m_path, m_name);
 
     std::vector<uint8_t> start(INDEX_FILE_HEADER_SIZE);
     std::string error;
@@ -167,8 +170,7 @@ bool Abr::BlockRestore::readRecords(const std::vector<uint8_t> &start, std::stri
 
 bool Abr::BlockRestore::open(const std::string &path, const std::string &name, const std::string &key)
 {
-    m_path = path;
-    m_name = name;
+    splitPlace(join_backup_path(path, name), m_path, m_name);
 
     std::string error;
     std::vector<uint8_t> start(kFirstPiece);
