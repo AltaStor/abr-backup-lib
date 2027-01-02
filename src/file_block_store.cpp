@@ -28,6 +28,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
 #endif
 
 namespace fs = std::filesystem;
@@ -59,9 +62,9 @@ namespace
     }
 
     // Writes a whole file that must not be there yet. exists tells a name that is taken from any other failure.
-    // A file that could not be written whole is removed again.
-    bool writeNewFile(const fs::path &filePath, const void *data, size_t length, bool &exists, bool &noFolder,
-                      std::string &error)
+    // A file that could not be written whole is removed again. With flush it is on stable storage at the end.
+    bool writeNewFile(const fs::path &filePath, const void *data, size_t length, bool flush, bool &exists,
+                      bool &noFolder, std::string &error)
     {
         exists = false;
         noFolder = false;
@@ -88,6 +91,10 @@ namespace
             }
             done += written;
         }
+        if (ok && flush && !FlushFileBuffers(handle)) {
+            error = std::system_category().message(static_cast<int>(GetLastError()));
+            ok = false;
+        }
         if (!CloseHandle(handle) && ok) {
             error = std::system_category().message(static_cast<int>(GetLastError()));
             ok = false;
@@ -111,6 +118,11 @@ namespace
                 break;
             }
             done += static_cast<size_t>(written);
+        }
+        // A file system that cannot flush says so with EINVAL, which leaves nothing to do
+        if (ok && flush && ::fsync(fd) != 0 && errno != EINVAL) {
+            error = errnoText(errno);
+            ok = false;
         }
         // A share reports a failed write back when the file is closed
         if (::close(fd) != 0 && ok) {
@@ -212,7 +224,7 @@ bool Abr::createFileBlockStore(const std::string &repository, const std::string 
     const fs::path written = folder / (std::string(STORE_FILE_NAME) + "." + uniqueTag() + UNFINISHED_EXT);
     bool exists = false;
     bool noFolder = false;
-    if (!writeNewFile(written, &description, sizeof(description), exists, noFolder, problem)) {
+    if (!writeNewFile(written, &description, sizeof(description), false, exists, noFolder, problem)) {
         error = "failed to write '" + written.string() + "': " + problem;
         return false;
     }
@@ -238,6 +250,7 @@ bool Abr::createFileBlockStore(const std::string &repository, const std::string 
 
 Abr::FileBlockStore::FileBlockStore(const FileBlockStoreParams &params)
     : m_store(folderIn(params.repository, params.store))
+    , m_neverBatch(params.flushEach)
 {
     if (m_store.empty()) {
         m_problem = "'" + params.store + "' is no path of a store in a repository";
@@ -264,24 +277,51 @@ Abr::FileBlockStore::~FileBlockStore()
 #endif
 }
 
-bool Abr::FileBlockStore::syncStorage(const std::vector<Pending> &blocks, std::string &error)
+bool Abr::FileBlockStore::prepareFlush([[maybe_unused]] std::string &error)
 {
-#ifdef __linux__
-    if (::syncfs(m_syncFd) == 0) {
+#ifndef _WIN32
+    std::lock_guard<std::mutex> lock(m_foldersLock);
+    if (m_syncFd >= 0) {
         return true;
     }
-    if (errno != ENOSYS) {
+    const fs::path base = m_sessionBlocks.empty() ? m_store : m_sessionBlocks.parent_path();
+    std::error_code ec;
+    FileUtil::createProtectedDirectories(base, ec);
+    const int fd = ::open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        error = "failed to open the folder '" + base.string() + "': " + errnoText(errno);
+        return false;
+    }
+#ifdef __linux__
+    // The local file systems a repository is kept on, by the numbers the kernel has for them
+    struct statfs info = {};
+    if (::fstatfs(fd, &info) == 0) {
+        switch (static_cast<uint32_t>(info.f_type)) {
+        case 0x0000EF53: // ext4
+        case 0x58465342: // XFS
+        case 0x9123683E: // Btrfs
+        case 0x2FC12FC1: // ZFS
+        case 0x01021994: // tmpfs, which keeps nothing through a crash in any case
+            m_flushEach = m_neverBatch;
+            break;
+        default:
+            break;
+        }
+    }
+#endif
+    m_syncFd = fd;
+#endif
+    return true;
+}
+
+bool Abr::FileBlockStore::syncStorage([[maybe_unused]] std::string &error)
+{
+#ifdef __linux__
+    if (!m_flushEach && ::syncfs(m_syncFd) != 0) {
         error = "flushing the storage of '" + m_store.string() + "' failed: " + errnoText(errno);
         return false;
     }
 #endif
-    for (const Pending &block : blocks) {
-        std::string problem;
-        if (!FileUtil::flushFile(block.written.string(), problem)) {
-            error = "flushing '" + block.written.string() + "' failed: " + problem;
-            return false;
-        }
-    }
     return true;
 }
 
@@ -290,7 +330,6 @@ bool Abr::FileBlockStore::settle(std::string &error)
     std::lock_guard<std::mutex> oneAtATime(m_settleLock);
 
     std::vector<std::pair<BlockName, Pending>> batch;
-    std::vector<Pending> files;
     {
         std::lock_guard<std::mutex> lock(m_pendingLock);
         batch.assign(m_pending.begin(), m_pending.end());
@@ -298,10 +337,7 @@ bool Abr::FileBlockStore::settle(std::string &error)
     if (batch.empty()) {
         return true;
     }
-    for (const auto &each : batch) {
-        files.push_back(each.second);
-    }
-    if (!syncStorage(files, error)) {
+    if (!syncStorage(error)) {
         return false;
     }
 
@@ -333,13 +369,9 @@ bool Abr::FileBlockStore::flush(std::string &error)
         error = m_problem;
         return false;
     }
-#ifndef _WIN32
-    if (m_syncFd < 0) {
-        return true; // nothing was written
-    }
-#endif
-    // Once for the blocks, and once more for the names they got
-    return settle(error) && syncStorage({}, error);
+    // Once for the blocks, and once more for the names they got. Where each block was flushed, the names follow with
+    // the index: it is flushed after them, and a file system keeps the order of such changes.
+    return settle(error) && (m_syncFd < 0 || syncStorage(error));
 }
 
 std::vector<fs::path> Abr::FileBlockStore::placesOf(const BlockName &name) const
@@ -479,35 +511,28 @@ bool Abr::FileBlockStore::put(const BlockName &name, const void *object, size_t 
             return true;
         }
     }
-#ifndef _WIN32
-    {
-        std::lock_guard<std::mutex> lock(m_foldersLock);
-        if (m_syncFd < 0) {
-            const fs::path base = owner ? m_store : m_sessionBlocks.parent_path();
-            std::error_code ec;
-            FileUtil::createProtectedDirectories(base, ec);
-            m_syncFd = ::open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (m_syncFd < 0) {
-                error = "failed to open the folder '" + base.string() + "': " + errnoText(errno);
-                return false;
-            }
-        }
+    if (!prepareFlush(error)) {
+        return false;
     }
-#endif
+
     const fs::path folder = place.parent_path();
     const fs::path unfinished = folder / (place.filename().string() + "." + uniqueTag() + UNFINISHED_EXT);
 
     std::string problem;
     bool exists = false;
     bool noFolder = false;
-    bool wrote = haveFolder(folder, error) && writeNewFile(unfinished, object, length, exists, noFolder, problem);
+    const auto write = [&] {
+        return haveFolder(folder, error)
+            && writeNewFile(unfinished, object, length, m_flushEach, exists, noFolder, problem);
+    };
+    bool wrote = write();
     if (!wrote && noFolder) {
         // The folder was there once and is gone, as the folder of a session is once its blocks were moved
         {
             std::lock_guard<std::mutex> lock(m_foldersLock);
             m_folders.erase(folder);
         }
-        wrote = haveFolder(folder, error) && writeNewFile(unfinished, object, length, exists, noFolder, problem);
+        wrote = write();
     }
     if (!wrote) {
         if (error.empty()) {
@@ -516,7 +541,7 @@ bool Abr::FileBlockStore::put(const BlockName &name, const void *object, size_t 
         return false;
     }
 
-    if (owner) {
+    if (owner && !m_flushEach) {
         // The block waits for its name until it is on stable storage, together with others
         bool enough = false;
         {
@@ -534,7 +559,7 @@ bool Abr::FileBlockStore::put(const BlockName &name, const void *object, size_t 
         return !enough || settle(error);
     }
 
-    // The block of a session gets its name now that it is whole, and only if the name is free
+    // A block that was flushed, and one the owner of the store will look at, gets its name now, if the name is free
     bool inPlace = false;
     FileUtil::putInPlace(unfinished.string(), place.string(), inPlace, problem, false);
     if (inPlace) {
@@ -654,7 +679,7 @@ bool Abr::FileRepositoryIo::writeNew(const std::string &name, const void *data, 
     const fs::path written = place.string() + UNFINISHED_EXT;
     std::string problem;
     bool noFolder = false;
-    if (!writeNewFile(written, data, length, exists, noFolder, problem)) {
+    if (!writeNewFile(written, data, length, false, exists, noFolder, problem)) {
         error = exists ? "'" + written.string() + "' exists: another run is writing this file, or one that did not "
                              + "finish left it"
                        : "failed to write '" + written.string() + "': " + problem;

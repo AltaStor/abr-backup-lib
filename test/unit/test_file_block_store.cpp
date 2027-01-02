@@ -465,8 +465,9 @@ TEST_F(FileBlockStoreTest, ABlockGetsItsNameOnlyOnceItWasFlushed)
     ASSERT_TRUE(store.put(name, object.data(), object.size(), written, error)) << error;
     EXPECT_EQ(written, BlockWrite::WRITTEN);
 
-    EXPECT_FALSE(fs::exists(storeFolder() / Abr::blockPath(name)));
-    EXPECT_FALSE(ask(another, name).stored);
+    // Where each block is flushed on its own, as on a share, it has its name at once
+    EXPECT_EQ(fs::exists(storeFolder() / Abr::blockPath(name)), !store.waitsForFlush());
+    EXPECT_EQ(ask(another, name).stored, !store.waitsForFlush());
 
     // Its own writer knows it all the same
     EXPECT_TRUE(ask(store, name).stored);
@@ -481,6 +482,26 @@ TEST_F(FileBlockStoreTest, ABlockGetsItsNameOnlyOnceItWasFlushed)
     EXPECT_EQ(filesBelow(storeFolder()).size(), 2u);
 }
 
+TEST_F(FileBlockStoreTest, ABlockThatIsFlushedOnItsOwnHasItsNameAtOnce)
+{
+    // As on a share, where a flush of the whole file system does not reach the server
+    FileBlockStore store({repository(), m_storePath, "", true});
+    FileBlockStore another = owner();
+    const Bytes object = bt::noise(5000, 181);
+    BlockWrite written;
+    std::string error;
+    ASSERT_TRUE(store.put(nameOf(18), object.data(), object.size(), written, error)) << error;
+    EXPECT_EQ(written, BlockWrite::WRITTEN);
+    EXPECT_FALSE(store.waitsForFlush());
+    EXPECT_TRUE(ask(another, nameOf(18)).stored);
+    EXPECT_EQ(fileBytes(storeFolder() / Abr::blockPath(nameOf(18))), object);
+
+    ASSERT_TRUE(store.put(nameOf(18), object.data(), object.size(), written, error)) << error;
+    EXPECT_EQ(written, BlockWrite::ALREADY_STORED);
+    EXPECT_TRUE(store.flush(error)) << error;
+    EXPECT_EQ(filesBelow(storeFolder()).size(), 2u);
+}
+
 TEST_F(FileBlockStoreTest, AWriterThatGoesAwayBeforeAFlushLeavesNothing)
 {
     {
@@ -490,6 +511,9 @@ TEST_F(FileBlockStoreTest, AWriterThatGoesAwayBeforeAFlushLeavesNothing)
         std::string error;
         ASSERT_TRUE(store.put(nameOf(17), object.data(), object.size(), written, error)) << error;
         EXPECT_EQ(filesBelow(storeFolder()).size(), 2u);
+        if (!store.waitsForFlush()) {
+            GTEST_SKIP() << "blocks have their names at once here";
+        }
     }
     EXPECT_EQ(filesBelow(storeFolder()), std::vector<std::string>{".store.abrs"});
 }

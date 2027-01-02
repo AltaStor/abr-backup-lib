@@ -31,6 +31,9 @@ namespace Abr
         // the folder .blocks there, and whoever owns the store checks them and moves them in.
         // Empty for a writer that owns the store and writes into it, and for a reader that looks into the store alone.
         std::string session;
+
+        // Flushes each block on its own also where one flush would serve many
+        bool flushEach = false;
     };
 
     // Makes a store: its folder and its description, which is written once and flushed.
@@ -45,7 +48,9 @@ namespace Abr
     //
     // A later backup relies on a name in the store without a look at the block. After a crash, though, a file that
     // was not flushed can be empty under the name it was given. So a writer of the store gives its blocks their names
-    // only once they are on stable storage: a batch of blocks at a time, since a flush for each would take too long.
+    // only once they are on stable storage. On a local file system one flush serves a batch of blocks, since a flush
+    // for each would take too long. A share has no such flush: the SMB client of Linux takes one for the whole file
+    // system and tells the server nothing of it. There, and wherever it is not known to work, each block is flushed.
     // The blocks of a session get their names at once, as the owner of the store looks at each of them.
     //
     class FileBlockStore : public IBlockStore
@@ -57,6 +62,9 @@ namespace Abr
         ~FileBlockStore() override;
 
         bool flush(std::string &error) override;
+
+        // Whether blocks wait for a common flush before they get their names. Known once a block was put.
+        bool waitsForFlush() const { return !m_flushEach; }
 
         bool readDescription(StoreDescription &description, std::string &error) override;
 
@@ -100,8 +108,11 @@ namespace Abr
         // Flushes the blocks that wait for their names and gives them out
         bool settle(std::string &error);
 
-        // Has the storage write everything it was given to the disks
-        bool syncStorage(const std::vector<Pending> &blocks, std::string &error);
+        // Opens the folder the storage is flushed through, and finds out whether one flush serves many blocks there
+        bool prepareFlush(std::string &error);
+
+        // Has the file system write everything it was given to the disks, unless blocks were flushed one by one
+        bool syncStorage(std::string &error);
 
         // Blocks wait for a flush until they take this much
         static constexpr uint64_t BATCH_BYTES = 256ull << 20;
@@ -111,7 +122,9 @@ namespace Abr
         std::map<BlockName, Pending> m_pending;
         uint64_t m_pendingBytes = 0;
         std::mutex m_settleLock; // one batch at a time
-        int m_syncFd = -1;       // opened before the first block, so that no write error since then is missed
+        bool m_neverBatch = false;
+        int m_syncFd = -1;       // opened before the first block, so that no write error is missed
+        bool m_flushEach = true; // each block is flushed when it is written
     };
 
     //

@@ -544,7 +544,10 @@ A name that exists is not written again, and not replaced.
 A later backup relies on a name in the store without a look at the block, and after a crash a file that was renamed and
 not flushed can be empty under its new name.
 A flush for each block would take too long, so a writer keeps a batch of blocks under their temporary names, flushes the
-storage once, and gives them their names then.
+file system once, and gives them their names then.
+That works on a local file system only.
+Over SMB the client of Linux accepts a flush of the whole file system and sends the server nothing, so there each block
+is flushed before it gets its name.
 Whoever moves the blocks of a session into the store does the same: check, flush, rename.
 A writer that is killed leaves files that end in `.tmp`.
 They are no blocks, and whoever removes unused blocks removes them once they are old.
