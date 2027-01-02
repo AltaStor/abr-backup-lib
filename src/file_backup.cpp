@@ -34,6 +34,7 @@ namespace fs = std::filesystem;
 #include "file_backup.h"
 #include "abr_backup_format.h"
 #include "backup_core.h"
+#include "file_util.h"
 
 namespace Abr
 {
@@ -107,7 +108,9 @@ namespace Abr
 
 ////////////
 
-namespace
+// What the file backend does to folders and files of a repository. The block store on files does the same,
+// see file_util.h for what it takes from here.
+namespace Abr::FileUtil
 {
     // The modes below are POSIX ones. On Windows std::filesystem can only turn them
     // into the read-only attribute -- which they leave off, since the owner may
@@ -339,14 +342,15 @@ namespace
 #endif
     }
 
-    // Gives a finished file its own name, and makes the name last through a crash.
+    // Gives a finished file its own name, and with flush makes the name last through a crash.
     // A name that is taken is left alone: inPlace tells whether the file got its name, also when the flush after
     // it failed.
-    bool putInPlace(const std::string &writtenPath, const std::string &filePath, bool &inPlace, std::string &error)
+    bool putInPlace(const std::string &writtenPath, const std::string &filePath, bool &inPlace, std::string &error,
+                    bool flush)
     {
         inPlace = false;
 #ifdef _WIN32
-        if (!MoveFileExA(writtenPath.c_str(), filePath.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        if (!MoveFileExA(writtenPath.c_str(), filePath.c_str(), flush ? MOVEFILE_WRITE_THROUGH : 0)) {
             error = lastErrorText(GetLastError());
             return false;
         }
@@ -372,7 +376,7 @@ namespace
         }
         inPlace = true;
 
-        if (!flushFolder(fs::path(filePath).parent_path(), error)) {
+        if (flush && !flushFolder(fs::path(filePath).parent_path(), error)) {
             error = "its folder could not be flushed: " + error;
             return false;
         }
@@ -380,6 +384,8 @@ namespace
         return true;
     }
 }
+
+using namespace Abr::FileUtil;
 
 Abr::FileBackupManager::~FileBackupManager()
 {

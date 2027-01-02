@@ -8,7 +8,8 @@ Blocks are shared by all backups that use one store, so data that is stored once
 Version 1.0, one index and one data file per backup, is described in [abr-backup-format.md](abr-backup-format.md).
 It stays readable for good, and a repository can hold backups of both versions.
 
-The library has the blocks, the store description and the index of version 2, with tests that pin their layouts.
+The library has the blocks, the store description, the index and the block store on files of version 2, with tests
+that pin their layouts.
 It does not store or restore backups in this version yet: this description comes first, and the code follows it.
 
 ## Contents
@@ -521,8 +522,10 @@ as much to be trusted as anyone who can write to the bucket.
 
 ### Blocks on the file backend
 
-A block is a file, written under `<name>.tmp` beside its place and renamed once it is complete.
-A name that exists is not written again.
+A block is a file, written beside its place under a temporary name that ends in `.tmp`, and given its own name once
+it is whole.
+Every writer has temporary names of its own, so two writers of one block do not write into one file.
+A name that exists is not written again, and not replaced.
 
 - A writer that shares the repository puts its blocks into the folder `.blocks` beside its index, see
   [New blocks of a session](#new-blocks-of-a-session), and reuses a block that is in the store without a look at its
@@ -623,6 +626,8 @@ A held block can be hidden, since a delete marker deletes no version, and is pur
 - [src/block_codec.cpp](../src/block_codec.cpp): block names, the derived keys, and the objects blocks are stored as
 - [src/store_description.cpp](../src/store_description.cpp): the store description and the wrapped key of a store
 - [src/index2.cpp](../src/index2.cpp): the index, its records, paths, parent check and the merge of a chain
+- [src/block_store.h](../src/block_store.h), [src/file_block_store.cpp](../src/file_block_store.cpp): a block store
+  as a backup and a restore see it, and the store in a file repository
 - [src/block_crypto.cpp](../src/block_crypto.cpp): the OpenSSL calls behind them
 - [test/unit/test_block_format.cpp](../test/unit/test_block_format.cpp): tests that pin the binary layouts
 - [test/unit/test_block_codec.cpp](../test/unit/test_block_codec.cpp),

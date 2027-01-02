@@ -94,6 +94,7 @@ add_library(backuplib STATIC
     src/block_codec.cpp
     src/store_description.cpp
     src/index2.cpp
+    src/file_block_store.cpp
 )
 
 target_include_directories(backuplib

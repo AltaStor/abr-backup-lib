@@ -48,6 +48,7 @@ add_executable(abr_unit_tests
     test_block_codec.cpp
     test_store_description.cpp
     test_index2.cpp
+    test_file_block_store.cpp
 )
 
 target_include_directories(abr_unit_tests
