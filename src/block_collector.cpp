@@ -236,8 +236,8 @@ namespace
             if (isNamed(entry.name, at)) {
                 m_found[at] = true;
                 // What can be told of a block without a read: no block is shorter than its header or longer than
-                // the largest the store takes
-                if (entry.size < Abr::BLOCK_HEADER_SIZE || entry.size > largest) {
+                // the largest the store takes. A task that reads the blocks finds the same, and more.
+                if (!keepAll && (entry.size < Abr::BLOCK_HEADER_SIZE || entry.size > largest)) {
                     addProblem(m_report.damaged, m_report.damagedBlocks, entry.name,
                                "it is stored with " + std::to_string(entry.size) + " bytes, which no block has");
                 }
@@ -393,21 +393,46 @@ namespace
             }
 
             if (!reason.empty()) {
-                std::lock_guard<std::mutex> oneAtATime(m_lock);
-                // A writer that relies on the block has to learn that it is gone, as when unused blocks are hidden
-                if (!m_params.reportOnly) {
-                    if (!raised && !blocks.raiseCounter(m_report.counter, problem)) {
+                // Where the storage keeps versions, the block may lie below what was put on top of it. It is made the
+                // newest version again then, and nothing is lost.
+                const auto isTheBlock = [&](const std::vector<uint8_t> &candidate) {
+                    std::string why;
+                    uint32_t size = 0;
+                    return codec.decode(name, candidate.data(), candidate.size(), content.data(), size, why);
+                };
+                bool restored = false;
+                bool held = false;
+                if (m_params.reportOnly) {
+                    if (!blocks.getOlder(name, codec.maxObjectSize(), isTheBlock, restored, problem)) {
                         return false;
                     }
-                    raised = true;
-                    if (!blocks.noteDamaged(name, true, problem) || !blocks.hide(name, problem)) {
-                        return false;
-                    }
+                } else if (!blocks.restoreOlder(name, codec.maxObjectSize(), isTheBlock, restored, held, problem)) {
+                    return false;
                 }
-                addProblem(m_report.damaged, m_report.damagedBlocks, name, reason);
-                if (!m_params.reportOnly) {
-                    ++m_report.hiddenBlocks;
-                    m_report.hiddenBytes += m_stored[i].size;
+
+                std::lock_guard<std::mutex> oneAtATime(m_lock);
+                if (restored) {
+                    addProblem(m_report.damaged, m_report.damagedBlocks, name,
+                               reason + "; an older version of it is the block"
+                                   + (m_params.reportOnly ? "" : ", and is the newest one again"));
+                    ++m_report.restoredBlocks;
+                } else {
+                    // A writer that relies on the block has to learn that it is gone, as when unused blocks are hidden
+                    if (!m_params.reportOnly) {
+                        if (!raised && !blocks.raiseCounter(m_report.counter, problem)) {
+                            return false;
+                        }
+                        raised = true;
+                        if (!blocks.noteDamaged(name, true, problem) || !blocks.hide(name, problem)) {
+                            return false;
+                        }
+                    }
+                    addProblem(m_report.damaged, m_report.damagedBlocks, name,
+                               reason + (held ? "; what lies on top of an older version is held under a lock" : ""));
+                    if (!m_params.reportOnly) {
+                        ++m_report.hiddenBlocks;
+                        m_report.hiddenBytes += m_stored[i].size;
+                    }
                 }
             }
             const uint64_t count = ++done;

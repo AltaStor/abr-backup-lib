@@ -64,6 +64,10 @@ namespace Abr
         bool get(const BlockName &name, size_t maxLength, std::vector<uint8_t> &object, bool &found,
                  std::string &error) override;
 
+        bool getOlder(const BlockName &name, size_t maxLength,
+                      const std::function<bool(const std::vector<uint8_t> &)> &take, bool &found,
+                      std::string &error) override;
+
         // A block is hidden by a delete marker where the bucket keeps versions, and by a copy into the folder
         // .trash of the store elsewhere. Every version of a purged block is deleted.
         bool listBlocks(const BlockVisitor &visit, std::string &error) override;
@@ -81,6 +85,10 @@ namespace Abr
         bool listDamaged(const std::function<bool(const BlockName &)> &visit, std::string &error) override;
 
         bool raiseCounter(uint64_t &counter, std::string &error) override;
+
+        bool restoreOlder(const BlockName &name, size_t maxLength,
+                          const std::function<bool(const std::vector<uint8_t> &)> &check, bool &restored, bool &held,
+                          std::string &error) override;
 
         // A hold is the Object Lock retention of the newest version of a block
         bool holdNewBlocks(const BlockHold &hold, std::string &error) override;
@@ -138,9 +146,9 @@ namespace Abr
         Sent send(const std::string &key, const void *object, size_t length, bool onlyIfAbsent, bool withEncoding,
                   std::string &error);
 
-        // Reads a whole object of up to maxLength bytes
+        // Reads a whole object of up to maxLength bytes: its newest version, or the one that is named
         bool read(const std::string &key, size_t maxLength, std::vector<uint8_t> &content, bool &found,
-                  std::string &error);
+                  std::string &error, const std::string &versionId = "");
 
         std::string keyOf(const BlockName &name) const;
 

@@ -437,3 +437,56 @@ TEST_P(BlockRestoreTest, AListingDoesNotGoThroughTheBlocksOfAStore)
     EXPECT_EQ(names.size(), 2u);
     EXPECT_LE(storage->listings, 3) << "one request to meet the store, and one or two for what is behind it";
 }
+
+// A bucket that keeps versions: a write to a stored name puts a version on top, and the block below it stays
+class BlockVersionsTest : public BlockRestoreTest
+{
+};
+
+INSTANTIATE_TEST_SUITE_P(Repositories, BlockVersionsTest,
+                         testing::Values(bt::Where{true, false, true}, bt::Where{true, true, true}), bt::nameOf);
+
+TEST_P(BlockVersionsTest, WhatWasPutOnTopOfABlockDoesNotTakeItAwayFromAReader)
+{
+    writeChain();
+    const BlockRecord damaged = block(1, content[1]);
+    const BlockRecord exchanged = block(3, content[3]);
+    const BlockRecord buried = block(6, content[6]);
+    const BlockRecord hiddenOne = block(0, content[0]);
+
+    // A changed copy of the block, a whole block of another name, two wrong versions one on the other, and a mark
+    // that hides the name
+    Bytes object = fileBytes(keyOf(damaged));
+    object[object.size() / 2] ^= 1;
+    plant(keyOf(damaged), object);
+    plant(keyOf(exchanged), fileBytes(keyOf(hiddenOne)));
+    plant(keyOf(buried), bt::text(100, 9));
+    plant(keyOf(buried), Bytes(8 << 20, 7));
+    storage->hide(keyOf(hiddenOne));
+
+    ut::CerrCapture cerr;
+    EXPECT_TRUE(readChain({{kFirst, "disk"}}) == imageOf(content)) << cerr.text();
+    EXPECT_FALSE(cerr.contains("Error:")) << cerr.text();
+    EXPECT_TRUE(cerr.contains("an older version of it is read")) << cerr.text();
+    EXPECT_TRUE(cerr.contains(Abr::blockNameText(nameIn(damaged)))) << cerr.text();
+
+    const auto restore = open(kFirst, "disk", secret());
+    ASSERT_TRUE(restore);
+    EXPECT_TRUE(damagedRanges(*restore).empty()) << "every block of the backup is there";
+}
+
+TEST_P(BlockVersionsTest, ABlockWithNoGoodVersionIsStillFoundDamaged)
+{
+    writeChain();
+    const BlockRecord damaged = block(1, content[1]);
+
+    // The block itself was never right, and what lies on top of it is not either
+    storage->body(keyOf(damaged))[40] ^= 1;
+    plant(keyOf(damaged), bt::text(200, 3));
+
+    const auto restore = open(kFirst, "disk", secret());
+    ASSERT_TRUE(restore);
+    ut::CerrCapture cerr;
+    EXPECT_EQ(damagedRanges(*restore), std::vector<uint32_t>{1});
+    EXPECT_EQ(readChain({{kFirst, "disk"}}), Bytes());
+}

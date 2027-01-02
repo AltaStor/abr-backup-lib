@@ -11,8 +11,8 @@ It stays readable for good, and a repository can hold backups of both versions.
 The library has the blocks, the store description, the index and the block stores on files and on S3 of version 2,
 with tests that pin their layouts, makes stores, writes and reads backups of this version, merges a chain into
 a full, takes the blocks of a session into their store, removes the blocks that no backup names, checks a store,
-and holds backups with their blocks under Object Lock.
-It does not yet fall back to an older version of a block: this description comes first, and the code follows it.
+holds backups with their blocks under Object Lock, and goes back to an older version of a block whose newest one is
+not the block.
 
 ## Contents
 
@@ -650,8 +650,11 @@ the other unused blocks.
    [Decoding and the check of a block](#decoding-and-the-check-of-a-block).
    Blocks are independent of each other, so many can be fetched and decoded at a time, and a name that occurs twice
    is fetched once.
-7. On S3 in a bucket with versions, a block whose newest version fails its check is tried in its older versions, and
-   the first one that matches the name is used.
+7. On S3 in a bucket with versions, a block whose newest version fails its check is tried in its older versions, from
+   the newest on, and the first one that matches the name is used.
+   So is a block whose name is hidden behind a delete marker.
+   A write to a stored name puts a version on top there and replaces nothing, so what anyone wrote to the name of a
+   block since, or a deletion of it, does not take the block away from a reader.
 
 ## Removing blocks
 
@@ -694,6 +697,8 @@ A store is checked as a whole, against the backups that name it:
 - **With a read of every block.** Each stored block is also read, decoded and compared with its name, which needs the
   key of an encrypted store.
   A block that fails is hidden and noted as damaged, with the counter raised as for any hidden block.
+  Where the bucket keeps versions and an older version of the name is the block, what was put on top of it is deleted
+  instead, and the block is the newest version again.
 
 Both tell, for each block they find missing or damaged, the backups that name it.
 A single backup is checked by reading the blocks its index names.

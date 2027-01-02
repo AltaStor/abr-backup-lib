@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <atomic>
 #include <mutex>
 
 namespace
@@ -220,30 +221,57 @@ bool Abr::BlockRestore::loadBlock(uint32_t rangeIndex, void *content, std::strin
     BlockName name;
     std::copy(std::begin(record.name), std::end(record.name), name.begin());
 
+    const BlockCodec &codec = *m_store->codec;
+    const uint32_t expected = blockLength(m_index.imageSize, m_index.blockSize, record.number());
+
+    // Whether an object is this block, which only a holder of the key can tell of an encrypted one
+    const auto isTheBlock = [&](const std::vector<uint8_t> &candidate, std::string &why) {
+        if (checksNeedKey()) {
+            BlockObjectInfo info;
+            return codec.inspect(candidate.data(), candidate.size(), info, why);
+        }
+        uint32_t length = 0;
+        if (!codec.decode(name, candidate.data(), candidate.size(), content, length, why)) {
+            return false;
+        }
+        if (length != expected) {
+            why = "it holds " + std::to_string(length) + " bytes, which is not the length of this block of the disk";
+            return false;
+        }
+        return true;
+    };
+
     std::vector<uint8_t> object;
     bool found = false;
-    if (!m_store->blocks->get(name, m_store->codec->maxObjectSize(), object, found, error)) {
-        return false;
-    }
-    if (!found) {
+    if (!m_store->blocks->get(name, codec.maxObjectSize(), object, found, error)) {
+        // An object of a size that no block has is no block, and a storage that does not answer is another matter
+        if (error.find("longer than") == std::string::npos) {
+            return false;
+        }
+    } else if (!found) {
         error = "the block store does not hold it";
-        return false;
+    } else if (isTheBlock(object, error)) {
+        return true;
     }
 
-    if (checksNeedKey()) {
-        BlockObjectInfo info;
-        return m_store->codec->inspect(object.data(), object.size(), info, error);
+    // A write to a stored name puts a version on top where the storage keeps versions, and the block below it stays.
+    // So what was put there since, or a mark that hides the name, does not take the block away from a reader.
+    bool older = false;
+    std::string problem;
+    const auto take = [&](const std::vector<uint8_t> &candidate) {
+        std::string why;
+        return isTheBlock(candidate, why);
+    };
+    if (!checksNeedKey() && m_store->blocks->getOlder(name, codec.maxObjectSize(), take, older, problem) && older) {
+        static std::atomic<int> told{0};
+        if (told++ < 20) {
+            tell("Warning: the newest version of block " + blockNameText(name) + " of '"
+                 + join_backup_path(m_path, m_name) + "' is not the block (" + error
+                 + "); an older version of it is read");
+        }
+        return true;
     }
-
-    uint32_t length = 0;
-    if (!m_store->codec->decode(name, object.data(), object.size(), content, length, error)) {
-        return false;
-    }
-    if (length != blockLength(m_index.imageSize, m_index.blockSize, record.number())) {
-        error = "it holds " + std::to_string(length) + " bytes, which is not the length of this block of the disk";
-        return false;
-    }
-    return true;
+    return false;
 }
 
 void Abr::BlockRestore::report(uint32_t rangeIndex, const std::string &error) const

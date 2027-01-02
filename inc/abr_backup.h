@@ -345,6 +345,10 @@ namespace Abr
         uint64_t damagedBlocks = 0;
         std::vector<StoreBlockProblem> damaged;
 
+        // Of the damaged ones, the blocks that had the right version below what was put on top of it, and have it
+        // as their newest again
+        uint64_t restoredBlocks = 0;
+
         // Backups below the folder of the store whose indexes could not be read, each with the reason.
         // Such a backup may name any block, so a task that meets one hides and deletes nothing.
         std::vector<std::string> unreadBackups;

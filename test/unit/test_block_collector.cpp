@@ -388,6 +388,28 @@ TEST_P(BlockCollectorTest, AReadOfEveryBlockFindsTheOnesThatAreNotWhatTheirNames
     EXPECT_TRUE(isStored(b));
     EXPECT_EQ(notedCount(), 0u);
 
+    // A bucket with versions has the blocks still, below what was put on top of them: they are the newest versions
+    // again after the read, and nothing has to be hidden
+    if (GetParam().versions) {
+        EXPECT_EQ(report.restoredBlocks, 2u) << "told by the run that changes nothing as well";
+        EXPECT_EQ(storage->versionsOf(keyOf(b)), 2u);
+        report = run(Abr::StoreTask::VERIFY);
+        ASSERT_TRUE(ran);
+        EXPECT_EQ(report.damagedBlocks, 2u);
+        EXPECT_EQ(report.restoredBlocks, 2u);
+        EXPECT_EQ(report.hiddenBlocks, 0u);
+        EXPECT_NE(report.damaged[0].reason.find("is the newest one again"), std::string::npos)
+            << report.damaged[0].reason;
+        EXPECT_EQ(storage->versionsOf(keyOf(b)), 1u);
+        EXPECT_EQ(fileBytes(keyOf(b)), good);
+        EXPECT_EQ(notedCount(), 0u);
+        EXPECT_EQ(counter(), 0u);
+        EXPECT_TRUE(reads("s1"));
+        EXPECT_TRUE(reads("s2"));
+        EXPECT_EQ(run(Abr::StoreTask::VERIFY).damagedBlocks, 0u);
+        return;
+    }
+
     report = run(Abr::StoreTask::VERIFY);
     ASSERT_TRUE(ran);
     ASSERT_EQ(report.damagedBlocks, 2u);
@@ -527,4 +549,41 @@ TEST_P(BlockCollectorTest, AFolderThatIsNoStoreIsRefused)
     params.store = storePath;
     params.waitingSeconds = -1;
     EXPECT_FALSE(manager->runStoreTask(params, secret(), report));
+}
+
+TEST_P(BlockCollectorTest, ABlockWithNoRightVersionIsHiddenAlsoWhereVersionsAreKept)
+{
+    if (!GetParam().versions) {
+        GTEST_SKIP() << "the other storages keep one version of a block";
+    }
+    const auto a = stored(0, 1);
+    const auto b = stored(1, 2);
+    backup("s1", {a, b});
+
+    // The block was damaged where it lay, and something else was put on top of it
+    storage->body(keyOf(b))[50] ^= 1;
+    plant(keyOf(b), bt::text(300, 2));
+    // Another one has its right version below a wrong one that is held under a lock
+    plant(keyOf(a), bt::text(300, 3));
+    storage->hold(keyOf(a));
+
+    const Abr::StoreReport report = run(Abr::StoreTask::VERIFY);
+    ASSERT_TRUE(ran);
+    EXPECT_EQ(report.damagedBlocks, 2u);
+    EXPECT_EQ(report.restoredBlocks, 0u);
+    EXPECT_EQ(report.hiddenBlocks, 2u);
+    EXPECT_FALSE(isStored(b));
+    EXPECT_EQ(notedCount(), 2u);
+    bool lockTold = false;
+    for (const Abr::StoreBlockProblem &problem : report.damaged) {
+        lockTold = lockTold || problem.reason.find("held under a lock") != std::string::npos;
+    }
+    EXPECT_TRUE(lockTold);
+
+    // A reader still finds the right version of the one that has it
+    const auto restore = open("job/vm/s1", "disk", secret());
+    ASSERT_TRUE(restore);
+    std::vector<char> room;
+    EXPECT_TRUE(restore->checkDataRange(0, room));
+    EXPECT_FALSE(restore->checkDataRange(1, room));
 }

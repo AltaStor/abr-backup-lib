@@ -114,6 +114,17 @@ namespace Abr
         virtual bool get(const BlockName &name, size_t maxLength, std::vector<uint8_t> &object, bool &found,
                          std::string &error) = 0;
 
+        // Gives the older versions of a name to the caller, the newest of them first, until it takes one.
+        // For a reader that found the newest version missing or not to be the block of its name: where the storage
+        // keeps versions, a write to a stored name puts a version on top and the one before it stays.
+        // found tells whether a version was taken. A storage without versions has none to give.
+        virtual bool getOlder(const BlockName &, size_t, const std::function<bool(const std::vector<uint8_t> &)> &,
+                              bool &found, std::string &)
+        {
+            found = false;
+            return true;
+        }
+
         // Has the blocks that are put from now on held, each from the moment it is stored.
         // A store that can hold nothing refuses.
         virtual bool holdNewBlocks(const BlockHold &, std::string &error)
@@ -170,6 +181,17 @@ namespace Abr
                                 std::string &)
         {
             result = AcceptedBlocks();
+            return true;
+        }
+
+        // Makes the newest version of a name that check takes for the block the current one again, by deleting what
+        // was put on top of it. restored is false when no version is the block, or when one on top is held under
+        // a lock, which held tells. A storage without versions has nothing to go back to.
+        virtual bool restoreOlder(const BlockName &, size_t, const std::function<bool(const std::vector<uint8_t> &)> &,
+                                  bool &restored, bool &held, std::string &)
+        {
+            restored = false;
+            held = false;
             return true;
         }
 

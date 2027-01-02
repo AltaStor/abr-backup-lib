@@ -300,6 +300,8 @@ namespace ut
                 getRetention(key, *response);
             } else if ((method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD) && query.empty()) {
                 get(key, *request, *response);
+            } else if (method == HttpMethod::HTTP_GET && query.size() == 1 && query.count("versionId")) {
+                get(key, *request, *response, query.find("versionId")->second.c_str());
             } else if (method == HttpMethod::HTTP_DELETE) {
                 ++deletions;
                 const auto versionId = query.find("versionId");
@@ -621,15 +623,27 @@ namespace ut
             }
         }
 
-        void get(const std::string &key, const Request &request, Response &response)
+        // The newest version of an object, or the one that is asked for by its ID
+        void get(const std::string &key, const Request &request, Response &response, const std::string &versionId = "")
         {
             const auto object = m_objects.find(key);
-            if (object == m_objects.end() || object->second.back().deleteMarker) {
-                fail(response, Aws::Http::HttpResponseCode::NOT_FOUND, "NoSuchKey");
+            const Version *asked = nullptr;
+            if (object != m_objects.end() && versionId.empty()) {
+                asked = &object->second.back();
+            } else if (object != m_objects.end()) {
+                for (const Version &version : object->second) {
+                    if (version.id == versionId) {
+                        asked = &version;
+                    }
+                }
+            }
+            if (!asked || asked->deleteMarker) {
+                fail(response, Aws::Http::HttpResponseCode::NOT_FOUND,
+                     versionId.empty() ? "NoSuchKey" : "NoSuchVersion");
                 return;
             }
 
-            const Version &newest = object->second.back();
+            const Version &newest = *asked;
             std::string body = newest.body;
             if (request.HasHeader("range")) {
                 const std::string range = request.GetHeaderValue("range").c_str(); // bytes=<first>-<last>

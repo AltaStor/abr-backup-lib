@@ -146,16 +146,21 @@ Abr::S3BlockStore::Sent Abr::S3BlockStore::send(const std::string &key, const vo
 }
 
 bool Abr::S3BlockStore::read(const std::string &key, size_t maxLength, std::vector<uint8_t> &content, bool &found,
-                             std::string &error)
+                             std::string &error, const std::string &versionId)
 {
     found = false;
 
     Aws::S3::Model::GetObjectRequest request;
     request.SetBucket(m_params.bucket);
     request.SetKey(key);
+    if (!versionId.empty()) {
+        request.SetVersionId(versionId);
+    }
 
-    // One byte more than the object may have tells a longer one.
+    // One byte more than the object may have tells a longer one, and no more than that is asked for: an object of
+    // any size then fits the buffer, and is told by its length and not by a failed read.
     // Each attempt gets a stream of its own, and so writes from the start of the buffer.
+    request.SetRange("bytes=0-" + std::to_string(maxLength));
     content.resize(maxLength + 1);
     void *const buffer = content.data();
     const size_t room = content.size();
@@ -171,6 +176,12 @@ bool Abr::S3BlockStore::read(const std::string &key, size_t maxLength, std::vect
     if (result != AttemptResult::Done) {
         if (isStatus(outcome.GetError(), Aws::Http::HttpResponseCode::NOT_FOUND)) {
             content.clear();
+            return true;
+        }
+        // An object without a byte has no first byte to give
+        if (isStatus(outcome.GetError(), Aws::Http::HttpResponseCode::REQUESTED_RANGE_NOT_SATISFIABLE)) {
+            content.clear();
+            found = true;
             return true;
         }
         error = "failed to read '" + key + "': " + std::string(outcome.GetError().GetMessage().c_str())
@@ -814,6 +825,98 @@ bool Abr::S3BlockStore::listDamaged(const std::function<bool(const BlockName &)>
     return ready(error)
         && listKeys(m_params.store + "/" + STORE_DAMAGED_FOLDER + "/", "",
                     [&](const BlockEntry &entry) { return visit(entry.name); }, error);
+}
+
+bool Abr::S3BlockStore::getOlder(const BlockName &name, size_t maxLength,
+                                 const std::function<bool(const std::vector<uint8_t> &)> &take, bool &found,
+                                 std::string &error)
+{
+    found = false;
+    bool versions = false;
+    if (!ready(error) || !keepsVersions(versions, error)) {
+        return false;
+    }
+    if (!versions) {
+        return true;
+    }
+    const std::string key = keyOf(name);
+    std::vector<KeyVersion> entries;
+    if (!versionsOf(key, entries, error)) {
+        return false;
+    }
+    // The storage lists the versions of a key from the newest on. The newest one is what a plain read gives.
+    for (const KeyVersion &entry : entries) {
+        if (entry.marker || entry.latest) {
+            continue;
+        }
+        std::vector<uint8_t> object;
+        bool there = false;
+        std::string problem;
+        // A version that cannot be read, or is longer than any block, is passed over as one that is no block
+        if (read(key, maxLength, object, there, problem, entry.id) && there && take(object)) {
+            found = true;
+            return true;
+        }
+    }
+    return true;
+}
+
+bool Abr::S3BlockStore::restoreOlder(const BlockName &name, size_t maxLength,
+                                     const std::function<bool(const std::vector<uint8_t> &)> &check, bool &restored,
+                                     bool &held, std::string &error)
+{
+    restored = false;
+    held = false;
+    bool versions = false;
+    if (!ready(error) || !keepsVersions(versions, error)) {
+        return false;
+    }
+    if (!versions) {
+        return true;
+    }
+    const std::string key = keyOf(name);
+    std::vector<KeyVersion> entries;
+    if (!versionsOf(key, entries, error)) {
+        return false;
+    }
+
+    // The versions come from the newest on. The first one below the newest that is the block stays, and everything
+    // that was put on the name after it goes: the versions before it in the list, and the marks of its time or later.
+    std::vector<const KeyVersion *> newer;
+    const KeyVersion *right = nullptr;
+    for (const KeyVersion &entry : entries) {
+        if (entry.marker) {
+            continue;
+        }
+        std::vector<uint8_t> object;
+        bool there = false;
+        std::string problem;
+        if (!entry.latest && read(key, maxLength, object, there, problem, entry.id) && there && check(object)) {
+            right = &entry;
+            break;
+        }
+        newer.push_back(&entry);
+    }
+    if (!right) {
+        return true;
+    }
+    for (const KeyVersion &entry : entries) {
+        if (entry.marker && entry.time >= right->time) {
+            newer.push_back(&entry);
+        }
+    }
+    for (const KeyVersion *entry : newer) {
+        bool refused = false;
+        if (!deleteKey(key, entry->id, refused, error)) {
+            return false;
+        }
+        if (refused) {
+            held = true;
+            return true;
+        }
+    }
+    restored = true;
+    return true;
 }
 
 bool Abr::S3BlockStore::holdNewBlocks(const BlockHold &hold, std::string &error)
