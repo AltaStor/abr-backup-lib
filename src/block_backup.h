@@ -99,6 +99,9 @@ namespace Abr
         bool encode(const BlockName &name, const Job &job, int level, std::vector<uint8_t> &object, std::string &error);
         void addRecord(uint64_t block, const BlockName *name, bool reused);
 
+        // Has a block that the backup relies on and did not write held as the backup is
+        bool holdReused(const BlockName &name, std::string &error);
+
         bool stopThreads();
         void fail(const std::string &error);
         bool checkReused(std::string &error);
@@ -116,6 +119,8 @@ namespace Abr
         std::shared_ptr<const OpenStore> m_store;
         std::shared_ptr<IBlockStore> m_blocks; // the store as this writer has it
         uint64_t m_counter = 0;
+        BlockHold m_hold;               // what the backup and every block it names are held under
+        std::set<BlockName> m_held;     // the blocks this run has held, or stored with the hold
         std::vector<BlockRecord> m_known; // what the chain before this backup holds, sorted by block
 
         // The block that is being put together, by the caller's thread alone

@@ -48,6 +48,7 @@
 #include "block_backup.h"
 #include "block_chain.h"
 #include "block_collector.h"
+#include "parallel.h"
 #include "block_restore.h"
 #include "s3_block_store.h"
 #include "s3_util.h"
@@ -897,14 +898,21 @@ bool Abr::S3BackupManager::createBackup(const std::string &path, const std::stri
     const BackupInfo& info, std::shared_ptr<IBackup> &pBackup, const std::string encryptionKey)
 {
     if (info.formatVersion == INDEX_FILE_VERSION_2) {
-        // Blocks are shared, so a hold has to cover the stored blocks a backup relies on as well as its new ones.
-        // Until that is done, a backup that asks for one is refused and not left with a part of it.
-        if (info.m_immutabilityMode != ImmutabilityMode::NONE) {
-            std::cerr << "Error: a backup of format version 2 cannot be held immutable yet" << std::endl;
+        // The moment the hold ends is fixed now, as for a backup of version 1, and is the same for the index and for
+        // every block the backup names
+        ObjectLockRetention held;
+        std::string why;
+        if (!resolveBackupRetention(getFolderInfo(), info, held, why)) {
+            std::cerr << "S3 bucket '" << getFolder() << "' " << why << "." << std::endl;
             return false;
         }
+        BackupInfo heldInfo = info;
+        heldInfo.m_immutabilityDays = 0;
+        heldInfo.m_immutabilityUntil =
+            held.m_mode == ImmutabilityMode::NONE ? 0 : held.m_retainUntil.Millis() / 1000;
+
         auto blocks = std::make_shared<BlockBackup>(shared_from_this(), *m_io, *m_stores);
-        if (!blocks->create(path, name, info, encryptionKey)) {
+        if (!blocks->create(path, name, heldInfo, encryptionKey)) {
             return false;
         }
         pBackup = blocks;
@@ -1362,6 +1370,39 @@ bool Abr::S3BackupManager::putBackupRetention(const std::string &path, const std
 {
     const std::string baseName = join_backup_path(path, name);
 
+    // A backup of format version 2 has its data in blocks that other backups name as well. Each of them is held at
+    // least as long as this backup, and never for less than it was: a hold of a block is only moved forward.
+    // The blocks come first, so that a held index never stands for blocks that are not.
+    bool blocksHeld = false;
+    {
+        BlockRestore blocks(shared_from_this(), *m_io, *m_stores);
+        std::string problem;
+        if (blocks.open(path, name, "", problem)) {
+            BlockHold hold;
+            hold.mode = retention.m_mode;
+            hold.until = retention.m_retainUntil.Millis() / 1000;
+            const auto store = m_io->openBlockStore(blocks.getInfo().store, "");
+            const std::vector<BlockRecord> &records = blocks.records();
+            std::string error;
+            if (!forEach(records.size(), 8, m_params.m_stopRequested, [&](size_t i, std::string &why) {
+                    if (records[i].zeros()) {
+                        return true;
+                    }
+                    BlockName block;
+                    std::copy(std::begin(records[i].name), std::end(records[i].name), block.begin());
+                    return store->holdBlock(block, hold, why);
+                }, error)) {
+                std::cerr << "Error: '" << join_backup_path(m_folder, baseName) << "' has a block that cannot be held: "
+                          << error << std::endl;
+                return false;
+            }
+            if (m_params.m_stopRequested && m_params.m_stopRequested()) {
+                return false;
+            }
+            blocksHeld = true;
+        }
+    }
+
     // Every object the backup is made of has to end up under the same
     // retention: one left on a shorter period would let the backup be taken
     // apart before the period the others are held for is out.
@@ -1370,8 +1411,8 @@ bool Abr::S3BackupManager::putBackupRetention(const std::string &path, const std
     // Without an index there is no backup to hold. A data object left there by a run that died before
     // its index was written is not one either, and holding it would only keep the leftover from being
     // cleaned up.
-    const RetentionOutcome data = index == RetentionOutcome::MISSING
-        ? RetentionOutcome::MISSING
+    const RetentionOutcome data = index == RetentionOutcome::MISSING ? RetentionOutcome::MISSING
+        : blocksHeld                                                 ? RetentionOutcome::HELD
         : putObjectRetention(baseName + Abr::DATA_FILE_EXT, retention);
 
     // The metadata blob is written by a command of its own, so a backup that

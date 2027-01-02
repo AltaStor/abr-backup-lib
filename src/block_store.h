@@ -17,10 +17,25 @@
 
 namespace Abr
 {
+    // The hold an object is kept under by a storage that can keep one from being deleted
+    struct BlockHold
+    {
+        ImmutabilityMode mode = ImmutabilityMode::NONE;
+
+        int64_t until = 0; // the moment it ends, in seconds since 1970
+
+        bool wanted() const { return mode != ImmutabilityMode::NONE; }
+
+        // Whether an object under this hold is kept at least as strictly and as long as another hold asks
+        bool covers(const BlockHold &other) const { return mode >= other.mode && until >= other.until; }
+    };
+
     // What a store tells about a name without a read of the block
     struct BlockState
     {
         bool stored = false;
+
+        BlockHold hold; // the hold the object is under, where the storage tells
 
         uint64_t size = 0; // size of the object
 
@@ -98,6 +113,22 @@ namespace Abr
         // An object longer than maxLength is no block of the store and fails the call.
         virtual bool get(const BlockName &name, size_t maxLength, std::vector<uint8_t> &object, bool &found,
                          std::string &error) = 0;
+
+        // Has the blocks that are put from now on held, each from the moment it is stored.
+        // A store that can hold nothing refuses.
+        virtual bool holdNewBlocks(const BlockHold &, std::string &error)
+        {
+            error = "this storage holds no block against deletion";
+            return false;
+        }
+
+        // Has a stored block held at least as strictly and as long as asked. A hold is only ever moved forward, since
+        // other backups rely on the block as well. A name that is not stored fails.
+        virtual bool holdBlock(const BlockName &, const BlockHold &, std::string &error)
+        {
+            error = "this storage holds no block against deletion";
+            return false;
+        }
 
         //
         // What only the owner of a store does: the passes over it, and the removal of blocks in two steps.

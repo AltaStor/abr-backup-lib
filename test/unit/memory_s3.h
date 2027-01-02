@@ -111,6 +111,12 @@ namespace ut
         // Does not tell whether the bucket keeps versions, as a storage that lacks the request
         bool hidesVersioning = false;
 
+        // The bucket has Object Lock: a version can be held in a mode until a moment, and is not deleted before
+        bool objectLock = false;
+
+        // How many holds were put on stored objects
+        int holds = 0;
+
         // How many copies inside the bucket and how many deletions arrived
         int copies = 0;
         int deletions = 0;
@@ -176,6 +182,19 @@ namespace ut
             return keys;
         }
 
+        // The moment the newest version of an object is held until, 0 for one that is not held
+        int64_t heldUntil(const std::string &key) const
+        {
+            const auto object = m_objects.find(key);
+            return object == m_objects.end() ? 0 : object->second.back().lockUntil;
+        }
+
+        std::string holdMode(const std::string &key) const
+        {
+            const auto object = m_objects.find(key);
+            return object == m_objects.end() ? "" : object->second.back().lockMode;
+        }
+
         size_t versionsOf(const std::string &key) const
         {
             const auto object = m_objects.find(key);
@@ -198,6 +217,10 @@ namespace ut
             if (path == bucketPath || path == bucketPath + "/") {
                 if (method == HttpMethod::HTTP_HEAD) {
                     response->SetResponseCode(HttpResponseCode::OK);
+                } else if (method == HttpMethod::HTTP_GET && query.count("object-lock") && objectLock) {
+                    response->SetResponseCode(HttpResponseCode::OK);
+                    writeBody(*response, "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>"
+                                         "</ObjectLockConfiguration>");
                 } else if (method == HttpMethod::HTTP_GET && query.count("object-lock")) {
                     fail(*response, HttpResponseCode::NOT_FOUND, "ObjectLockConfigurationNotFoundError");
                 } else if (method == HttpMethod::HTTP_GET && query.count("uploads")) {
@@ -271,8 +294,10 @@ namespace ut
                 fail(*response, HttpResponseCode::FORBIDDEN, "AccessDenied");
             } else if (!pageForAll.empty() && (method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD)) {
                 answerWithPage(*request, *response);
+            } else if (method == HttpMethod::HTTP_PUT && query.count("retention")) {
+                putRetention(key, *request, *response);
             } else if (method == HttpMethod::HTTP_GET && query.count("retention")) {
-                fail(*response, HttpResponseCode::NOT_FOUND, "NoSuchObjectLockConfiguration");
+                getRetention(key, *response);
             } else if ((method == HttpMethod::HTTP_GET || method == HttpMethod::HTTP_HEAD) && query.empty()) {
                 get(key, *request, *response);
             } else if (method == HttpMethod::HTTP_DELETE) {
@@ -297,7 +322,65 @@ namespace ut
             Aws::String sha256; // as the write gave it, in Base64
             std::map<std::string, std::string> metadata; // by name, without the x-amz-meta- before it
             int64_t modified = 0; // by the clock of the storage
+            std::string lockMode; // GOVERNANCE or COMPLIANCE, for a version under Object Lock
+            int64_t lockUntil = 0;
         };
+
+        static int64_t secondsOf(const std::string &time)
+        {
+            return Aws::Utils::DateTime(time.c_str(), Aws::Utils::DateFormat::ISO_8601).Millis() / 1000;
+        }
+
+        // The text between the tags of an element in a small document
+        static std::string element(const std::string &text, const std::string &name)
+        {
+            const size_t start = text.find("<" + name + ">");
+            const size_t end = text.find("</" + name + ">");
+            return start == std::string::npos || end == std::string::npos
+                       ? std::string()
+                       : text.substr(start + name.size() + 2, end - start - name.size() - 2);
+        }
+
+        bool isHeld(const Version &version) const { return version.held || version.lockUntil > now; }
+
+        // A hold on the newest version of an object. It is moved forward and never back, and a stricter mode stays.
+        void putRetention(const std::string &key, const Request &request, Response &response)
+        {
+            const auto object = m_objects.find(key);
+            if (!objectLock) {
+                fail(response, Aws::Http::HttpResponseCode::BAD_REQUEST, "InvalidRequest");
+                return;
+            }
+            if (object == m_objects.end() || object->second.back().deleteMarker) {
+                fail(response, Aws::Http::HttpResponseCode::NOT_FOUND, "NoSuchKey");
+                return;
+            }
+            const std::string body = bodyOf(request);
+            const std::string mode = element(body, "Mode");
+            const int64_t until = secondsOf(element(body, "RetainUntilDate"));
+            Version &version = object->second.back();
+            if (until < version.lockUntil || (version.lockMode == "COMPLIANCE" && mode != "COMPLIANCE")) {
+                fail(response, Aws::Http::HttpResponseCode::FORBIDDEN, "AccessDenied");
+                return;
+            }
+            ++holds;
+            version.lockMode = mode;
+            version.lockUntil = until;
+            response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+        }
+
+        void getRetention(const std::string &key, Response &response)
+        {
+            const auto object = m_objects.find(key);
+            if (object == m_objects.end() || object->second.back().lockMode.empty()) {
+                fail(response, Aws::Http::HttpResponseCode::NOT_FOUND, "NoSuchObjectLockConfiguration");
+                return;
+            }
+            const Version &version = object->second.back();
+            response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+            writeBody(response, "<Retention><Mode>" + version.lockMode + "</Mode><RetainUntilDate>"
+                                    + timeText(version.lockUntil) + "</RetainUntilDate></Retention>");
+        }
 
         // A moment as a listing writes it
         static std::string timeText(int64_t seconds)
@@ -507,6 +590,10 @@ namespace ut
             add(key, body, false);
             Version &version = m_objects[key].back();
             version.sha256 = forgetsSha256 ? "" : sha256;
+            if (objectLock && request.HasHeader("x-amz-object-lock-mode")) {
+                version.lockMode = request.GetHeaderValue("x-amz-object-lock-mode").c_str();
+                version.lockUntil = secondsOf(request.GetHeaderValue("x-amz-object-lock-retain-until-date").c_str());
+            }
             for (const auto &header : request.GetHeaders()) {
                 const std::string name = header.first.c_str();
                 if (name.compare(0, metaPrefix.size(), metaPrefix) == 0) {
@@ -581,6 +668,10 @@ namespace ut
             if (!newest.id.empty()) {
                 response.AddHeader("x-amz-version-id", newest.id.c_str());
             }
+            if (!newest.lockMode.empty()) {
+                response.AddHeader("x-amz-object-lock-mode", newest.lockMode.c_str());
+                response.AddHeader("x-amz-object-lock-retain-until-date", timeText(newest.lockUntil).c_str());
+            }
             writeBody(response, body);
         }
 
@@ -619,7 +710,7 @@ namespace ut
                 auto &versions = object->second;
                 const auto version = std::find_if(versions.begin(), versions.end(),
                                                   [&](const Version &item) { return item.id == versionId; });
-                if (version != versions.end() && version->held) {
+                if (version != versions.end() && isHeld(*version)) {
                     fail(response, Aws::Http::HttpResponseCode::FORBIDDEN, "AccessDenied");
                     return;
                 }

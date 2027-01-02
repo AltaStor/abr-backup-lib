@@ -23,6 +23,7 @@
 #include <aws/s3/model/ListObjectVersionsRequest.h>
 #include <aws/s3/model/ListObjectsV2Request.h>
 #include <aws/s3/model/PutObjectRequest.h>
+#include <aws/s3/model/PutObjectRetentionRequest.h>
 
 namespace
 {
@@ -309,6 +310,14 @@ bool Abr::S3BlockStore::askKey(const std::string &key, BlockState &state, std::s
     const auto &answer = outcome.GetResult();
     state.stored = true;
     state.size = static_cast<uint64_t>(answer.GetContentLength());
+
+    // The hold of the object, which the storage tells a key that may read it
+    if (answer.GetObjectLockMode() != Aws::S3::Model::ObjectLockMode::NOT_SET) {
+        state.hold.mode = answer.GetObjectLockMode() == Aws::S3::Model::ObjectLockMode::COMPLIANCE
+                              ? ImmutabilityMode::COMPLIANCE
+                              : ImmutabilityMode::GOVERNANCE;
+        state.hold.until = answer.GetObjectLockRetainUntilDate().Millis() / 1000;
+    }
 
     // The checksum is 32 bytes in 44 characters of Base64. A storage that keeps none, or one of the parts of an
     // upload, tells nothing a block can be compared with.
@@ -807,6 +816,60 @@ bool Abr::S3BlockStore::listDamaged(const std::function<bool(const BlockName &)>
                     [&](const BlockEntry &entry) { return visit(entry.name); }, error);
 }
 
+bool Abr::S3BlockStore::holdNewBlocks(const BlockHold &hold, std::string &error)
+{
+    if (!ready(error)) {
+        return false;
+    }
+    m_params.retention.m_mode = hold.mode;
+    m_params.retention.m_retainUntil = Aws::Utils::DateTime(hold.until * 1000);
+    return true;
+}
+
+bool Abr::S3BlockStore::holdBlock(const BlockName &name, const BlockHold &hold, std::string &error)
+{
+    if (!ready(error)) {
+        return false;
+    }
+    const std::string key = keyOf(name);
+    BlockState state;
+    if (!askKey(key, state, error)) {
+        return false;
+    }
+    if (!state.stored) {
+        error = "'" + key + "' is not stored, and cannot be held";
+        return false;
+    }
+    if (!hold.wanted() || state.hold.covers(hold)) {
+        return true;
+    }
+
+    // Never back: the later of the two moments, and the stricter of the two modes
+    Aws::S3::Model::ObjectLockRetention retention;
+    retention.SetMode(std::max(hold.mode, state.hold.mode) == ImmutabilityMode::COMPLIANCE
+                          ? Aws::S3::Model::ObjectLockRetentionMode::COMPLIANCE
+                          : Aws::S3::Model::ObjectLockRetentionMode::GOVERNANCE);
+    retention.SetRetainUntilDate(Aws::Utils::DateTime(std::max(hold.until, state.hold.until) * 1000));
+
+    Aws::S3::Model::PutObjectRetentionRequest request;
+    request.SetBucket(m_params.bucket);
+    request.SetKey(key);
+    request.SetRetention(retention);
+
+    Aws::S3::Model::PutObjectRetentionOutcome outcome;
+    std::chrono::milliseconds waited{0};
+    const AttemptResult result = m_params.retry->run([&] {
+        outcome = m_params.client->PutObjectRetention(request);
+        return attemptResult(outcome);
+    }, nullptr, &waited);
+    if (result != AttemptResult::Done) {
+        error = "failed to hold '" + key + "': " + std::string(outcome.GetError().GetMessage().c_str())
+            + S3Util::triedFor(waited);
+        return false;
+    }
+    return true;
+}
+
 bool Abr::S3BlockStore::raiseCounter(uint64_t &counter, std::string &error)
 {
     bool versions = false;
@@ -897,6 +960,12 @@ bool Abr::S3RepositoryIo::readPiece(const std::string &name, uint64_t offset, si
 bool Abr::S3RepositoryIo::writeNew(const std::string &name, const void *data, size_t length, bool &exists,
                                    std::string &error)
 {
+    return writeNewHeld(name, data, length, BlockHold(), exists, error);
+}
+
+bool Abr::S3RepositoryIo::writeNewHeld(const std::string &name, const void *data, size_t length,
+                                       const BlockHold &hold, bool &exists, std::string &error)
+{
     exists = false;
     if (!isRepositoryPath(name)) {
         error = "'" + name + "' is no path of a file in a bucket";
@@ -926,6 +995,9 @@ bool Abr::S3RepositoryIo::writeNew(const std::string &name, const void *data, si
     }
 
     S3BlockStore sender(paramsFor(name));
+    if (hold.wanted() && !sender.holdNewBlocks(hold, error)) {
+        return false;
+    }
     switch (sender.send(name, data, length, true, false, error)) {
     case S3BlockStore::Sent::STORED:
         return true;

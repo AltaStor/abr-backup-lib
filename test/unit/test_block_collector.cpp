@@ -467,20 +467,32 @@ TEST_P(BlockCollectorTest, ABlockUnderALockWaitsForItsDate)
     if (!GetParam().versions) {
         GTEST_SKIP() << "only a bucket with versions holds an object under a lock";
     }
+    // What a held backup that failed leaves: blocks under a hold that no index names
     const auto a = stored(0, 1);
     const auto held = stored(1, 2);
     backup("s1", {a});
-    storage->hold(keyOf(held));
+    std::string error;
+    ASSERT_TRUE(blocks->holdBlock(nameIn(held), {Abr::ImmutabilityMode::GOVERNANCE, storage->now + 10 * kDay}, error))
+        << error;
     age(2 * kDay);
-    ASSERT_EQ(collect().hiddenBlocks, 1u);
+    ASSERT_EQ(collect().hiddenBlocks, 1u) << "hidden at once, since a delete marker deletes nothing";
     age(2 * kDay);
 
-    const Abr::StoreReport report = collect();
+    Abr::StoreReport report = collect();
     ASSERT_TRUE(ran);
     EXPECT_EQ(report.heldBlocks, 1u);
     EXPECT_EQ(report.purgedBlocks, 0u);
     EXPECT_EQ(hiddenCount(), 1u);
     EXPECT_FALSE(isStored(held));
+
+    // Its date has passed
+    age(10 * kDay);
+    report = collect();
+    ASSERT_TRUE(ran);
+    EXPECT_EQ(report.heldBlocks, 0u);
+    EXPECT_EQ(report.purgedBlocks, 1u);
+    EXPECT_EQ(hiddenCount(), 0u);
+    EXPECT_EQ(storage->versionsOf(keyOf(held)), 0u);
 }
 
 TEST_P(BlockCollectorTest, WhatKilledWritersLeftGoesWithARun)

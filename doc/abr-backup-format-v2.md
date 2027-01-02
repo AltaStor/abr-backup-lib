@@ -10,9 +10,9 @@ It stays readable for good, and a repository can hold backups of both versions.
 
 The library has the blocks, the store description, the index and the block stores on files and on S3 of version 2,
 with tests that pin their layouts, makes stores, writes and reads backups of this version, merges a chain into
-a full, takes the blocks of a session into their store, removes the blocks that no backup names and checks a store.
-It does not yet hold blocks under Object Lock or fall back to an older version of a block: this description comes
-first, and the code follows it.
+a full, takes the blocks of a session into their store, removes the blocks that no backup names, checks a store,
+and holds backups with their blocks under Object Lock.
+It does not yet fall back to an older version of a block: this description comes first, and the code follows it.
 
 ## Contents
 
@@ -703,8 +703,25 @@ A single backup is checked by reading the blocks its index names.
 Retention is a property of the storage and not of the format, as in version 1.
 On a bucket with Object Lock every block, index and metadata object is held on its own, with a mode and a
 retain-until date.
-A block is held until the latest date of the backups that name it, so a hold is only ever moved forward.
-A held block can be hidden, since a delete marker deletes no version, and is purged after its date.
+
+- **A held backup holds every block it names**, until the moment its index is held until.
+  A block that its writer stores gets the hold with the write.
+  A block that it finds stored gets its hold moved forward, by one request that asks for the hold it has and one
+  that sets the new one, where that is needed.
+- **A hold of a block is only ever moved forward**: to the later of two moments and the stricter of two modes.
+  Other backups name the block as well, so it is held until the latest date of all of them.
+- **An incremental holds the blocks it names itself.**
+  The blocks it leaves out are those of the backups before it, which hold them, so the backups of a chain are held
+  until one date to be of use.
+- **The hold of a stored backup is changed** for its blocks first and for its index then, so that a held index never
+  stands for blocks that are not held.
+  A block that is not stored fails the change before the index is touched.
+- **A merged full** names every block of its chain and is held as any other stored backup, which holds all of them.
+- **A held block that no backup names** can be hidden at once, since a delete marker deletes no version.
+  It is purged when its date has passed, and stays hidden until then.
+
+A writer whose key may not set a hold writes without one, and whoever owns the store holds the backup afterwards.
+The file backend holds nothing, and refuses a backup that asks for a hold.
 
 ## Limitations and compatibility notes
 

@@ -82,6 +82,11 @@ namespace Abr
 
         bool raiseCounter(uint64_t &counter, std::string &error) override;
 
+        // A hold is the Object Lock retention of the newest version of a block
+        bool holdNewBlocks(const BlockHold &hold, std::string &error) override;
+
+        bool holdBlock(const BlockName &name, const BlockHold &hold, std::string &error) override;
+
     private:
         enum class Sent { STORED, NAME_TAKEN, FAILED };
 
@@ -168,6 +173,9 @@ namespace Abr
 
         bool writeNew(const std::string &name, const void *data, size_t length, bool &exists,
                       std::string &error) override;
+
+        bool writeNewHeld(const std::string &name, const void *data, size_t length, const BlockHold &hold,
+                          bool &exists, std::string &error) override;
 
         bool remove(const std::string &name, std::string &error) override;
 

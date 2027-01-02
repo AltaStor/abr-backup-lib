@@ -155,6 +155,20 @@ bool Abr::BlockBackup::prepare(const std::string &key, std::string &error)
     if (!m_blocks->readCounter(m_counter, error)) {
         return false;
     }
+
+    // A backup that is held immutable holds every block it names until the same moment: the ones it stores from the
+    // start, and the ones it finds stored by moving their holds forward
+    m_hold.mode = m_info.m_immutabilityMode;
+    m_hold.until = m_info.m_immutabilityUntil;
+    if (m_hold.wanted()) {
+        if (m_hold.until <= 0) {
+            error = "the moment its hold ends is not known";
+            return false;
+        }
+        if (!m_blocks->holdNewBlocks(m_hold, error)) {
+            return false;
+        }
+    }
     return m_info.parent.empty() || readParents(key, error);
 }
 
@@ -363,6 +377,9 @@ bool Abr::BlockBackup::storeBlock(const Job &job, std::vector<uint8_t> &object, 
     }
     if (known && std::equal(name.begin(), name.end(), known->name)) {
         if (!m_info.incremental) {
+            if (!holdReused(name, error)) {
+                return false;
+            }
             addRecord(job.block, &name, true);
         }
         return true;
@@ -396,6 +413,10 @@ bool Abr::BlockBackup::ensureStored(const BlockName &name, const Job &job, std::
         ++m_newBlocks;
         m_newStoredSize += object.size();
         reused = false;
+        if (m_hold.wanted()) {
+            std::lock_guard<std::mutex> lock(m_lock);
+            m_held.insert(name);
+        }
         return true;
     };
 
@@ -420,7 +441,7 @@ bool Abr::BlockBackup::ensureStored(const BlockName &name, const Job &job, std::
 
         if (m_blocks->holdsCheckedBlocks()) {
             reused = true;
-            return true;
+            return holdReused(name, error);
         }
 
         // Anyone who writes to the storage may have stored something else under the name. The object this writer
@@ -439,7 +460,7 @@ bool Abr::BlockBackup::ensureStored(const BlockName &name, const Job &job, std::
             }
             if (same) {
                 reused = true;
-                return true;
+                return holdReused(name, error);
             }
         }
         return encode(name, job, m_index.level, object, error)
@@ -447,6 +468,25 @@ bool Abr::BlockBackup::ensureStored(const BlockName &name, const Job &job, std::
     }
     error = "the block store gives other answers each time it is asked for " + blockNameText(name);
     return false;
+}
+
+bool Abr::BlockBackup::holdReused(const BlockName &name, std::string &error)
+{
+    if (!m_hold.wanted()) {
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        if (m_held.count(name)) {
+            return true;
+        }
+    }
+    if (!m_blocks->holdBlock(name, m_hold, error)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(m_lock);
+    m_held.insert(name);
+    return true;
 }
 
 void Abr::BlockBackup::waitForBlocks()
@@ -518,7 +558,8 @@ bool Abr::BlockBackup::commit(std::string &error)
     std::string digest;
     bool exists = false;
     if (!buildIndex(m_index, records, m_index.encrypted ? m_store->keys.index : nullptr, file, digest, error)
-        || !m_io.writeNew(join_backup_path(m_path, m_name) + INDEX_FILE_EXT, file.data(), file.size(), exists, error)) {
+        || !m_io.writeNewHeld(join_backup_path(m_path, m_name) + INDEX_FILE_EXT, file.data(), file.size(), m_hold,
+                              exists, error)) {
         return false;
     }
     m_info.indexDigest = digest;

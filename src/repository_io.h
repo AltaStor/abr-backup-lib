@@ -33,6 +33,18 @@ namespace Abr
         virtual bool writeNew(const std::string &name, const void *data, size_t length, bool &exists,
                               std::string &error) = 0;
 
+        // The same, with the file held against deletion from the moment it is written. Storage that can hold
+        // nothing refuses a hold.
+        virtual bool writeNewHeld(const std::string &name, const void *data, size_t length, const BlockHold &hold,
+                                  bool &exists, std::string &error)
+        {
+            if (hold.wanted()) {
+                error = "this storage holds no file against deletion";
+                return false;
+            }
+            return writeNew(name, data, length, exists, error);
+        }
+
         // Removes a file. One that is not there counts as removed.
         virtual bool remove(const std::string &name, std::string &error) = 0;
 

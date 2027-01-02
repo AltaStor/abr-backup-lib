@@ -90,7 +90,9 @@ namespace bt
                 io = std::make_shared<Abr::FileRepositoryIo>(params.m_folder);
                 return;
             }
+            // A bucket that keeps versions has Object Lock as well here, as the ones of the lab have
             storage->versioned = GetParam().versions;
+            storage->objectLock = GetParam().versions;
             Aws::Http::SetHttpClientFactory(Aws::MakeShared<ut::MemoryS3ClientFactory>("MemoryS3", storage));
             Abr::S3BackupManagerParams params;
             params.m_size = sizeof(params);

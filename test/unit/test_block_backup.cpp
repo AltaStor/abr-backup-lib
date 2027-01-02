@@ -794,13 +794,175 @@ TEST_P(BlockBackupS3Test, AStorageThatStaysBusyFailsTheBackupAndTheNextRunGoesOn
     EXPECT_EQ(readChain({kFirst}), image);
 }
 
-TEST_P(BlockBackupS3Test, AHoldIsRefusedUntilItCoversSharedBlocks)
+TEST_P(BlockBackupS3Test, ABucketWithoutObjectLockRefusesAHeldBackup)
 {
-    Abr::BackupInfo info = infoFor(10 * kBlock, "", false);
+    const Bytes image = diskImage();
+    Abr::BackupInfo info = infoFor(image.size(), "", false);
     info.m_immutabilityMode = Abr::ImmutabilityMode::GOVERNANCE;
     info.m_immutabilityDays = 7;
-    std::shared_ptr<Abr::IBackup> backup;
     ut::CerrCapture cerr;
-    EXPECT_FALSE(manager->createBackup(kFirst, "disk", info, backup, secret()));
-    EXPECT_TRUE(cerr.contains("immutable")) << cerr.text();
+    EXPECT_FALSE(write(kFirst, info, image, {{0, image.size()}}).created);
+    EXPECT_TRUE(cerr.contains("does not support governance immutability")) << cerr.text();
+    EXPECT_FALSE(indexExists(kFirst));
+}
+
+// A bucket with Object Lock, in which a backup and the blocks it names are held until a moment
+class BlockHoldTest : public BlockBackupTest
+{
+protected:
+    void SetUp() override
+    {
+        BlockBackupTest::SetUp();
+        // A hold is asked for by the clock here, so the storage goes by the same one
+        storage->now = static_cast<int64_t>(time(nullptr));
+    }
+
+    Abr::BackupInfo heldInfo(size_t imageSize, int64_t until, const std::string &parent = "", bool incremental = false)
+    {
+        Abr::BackupInfo info = infoFor(imageSize, parent, incremental);
+        info.m_immutabilityMode = Abr::ImmutabilityMode::GOVERNANCE;
+        info.m_immutabilityUntil = until;
+        return info;
+    }
+
+    int64_t indexUntil(const std::string &path) const { return storage->heldUntil(path + "/disk.abri"); }
+
+    // The records of a backup that name a block
+    std::vector<Abr::BlockRecord> namedIn(const std::string &path)
+    {
+        const Bytes file = fileBytes(path + "/disk.abri");
+        Abr::IndexScanner scanner;
+        std::vector<Abr::BlockRecord> read;
+        std::string digest;
+        std::string error;
+        EXPECT_TRUE(scanner.begin(file.data(), nullptr, error)
+                    && scanner.feed(file.data() + 4096, file.size() - 4096, read, error)
+                    && scanner.finish(digest, error))
+            << error;
+        read.erase(std::remove_if(read.begin(), read.end(), [](const Abr::BlockRecord &each) { return each.zeros(); }),
+                   read.end());
+        return read;
+    }
+
+    // The moments the blocks of a backup are held until, each once
+    std::set<int64_t> blocksUntil(const std::string &path)
+    {
+        std::set<int64_t> moments;
+        for (const Abr::BlockRecord &record : namedIn(path)) {
+            moments.insert(storage->heldUntil(keyOf(record)));
+        }
+        return moments;
+    }
+
+    const int64_t kDay = 24 * 3600;
+};
+
+INSTANTIATE_TEST_SUITE_P(Repositories, BlockHoldTest,
+                         testing::Values(bt::Where{true, false, true}, bt::Where{true, true, true}), bt::nameOf);
+
+TEST_P(BlockHoldTest, AHeldBackupHoldsItsIndexAndEveryBlockItNames)
+{
+    Bytes image = diskImage();
+    ASSERT_TRUE(writeFull(kFirst, image).done);
+    EXPECT_EQ(indexUntil(kFirst), 0);
+    EXPECT_EQ(blocksUntil(kFirst), std::set<int64_t>{0});
+
+    // One new block, which is stored with the hold, and seven that are found stored and get theirs moved forward
+    const int64_t later = storage->now + 20 * kDay;
+    setBlock(image, 1, bt::noise(kBlock, 70));
+    Result result = write(kSecond, heldInfo(image.size(), later), image, {{0, image.size()}});
+    ASSERT_TRUE(result.done);
+    EXPECT_EQ(result.newBlocks, 1u);
+    EXPECT_EQ(indexUntil(kSecond), later);
+    EXPECT_EQ(storage->holdMode(kSecond + "/disk.abri"), "GOVERNANCE");
+    EXPECT_EQ(blocksUntil(kSecond), std::set<int64_t>{later});
+    EXPECT_EQ(storage->holds, 7);
+    EXPECT_EQ(result.info.m_immutabilityUntil, later);
+
+    // A backup that is held for less leaves the blocks as they are: other backups rely on them for longer.
+    // It knows the backup before it, and so asks about none of them for its data.
+    const int64_t sooner = storage->now + 10 * kDay;
+    result = write(kThird, heldInfo(image.size(), sooner, kSecond + "/disk"), image, {{0, image.size()}});
+    ASSERT_TRUE(result.done);
+    EXPECT_EQ(indexUntil(kThird), sooner);
+    EXPECT_EQ(blocksUntil(kThird), std::set<int64_t>{later});
+    EXPECT_EQ(storage->holds, 7);
+
+    // One that is held for longer moves every block forward
+    const int64_t latest = storage->now + 30 * kDay;
+    result = write("job/vm/session-4", heldInfo(image.size(), latest, kThird + "/disk"), image, {{0, image.size()}});
+    ASSERT_TRUE(result.done);
+    EXPECT_EQ(blocksUntil("job/vm/session-4"), std::set<int64_t>{latest});
+    EXPECT_EQ(readChain({"job/vm/session-4"}), image);
+}
+
+TEST_P(BlockHoldTest, AnIncrementalHoldsTheBlocksItNames)
+{
+    Bytes image = diskImage();
+    ASSERT_TRUE(writeFull(kFirst, image).done);
+
+    // A block that is new to the store, and one that takes the content of a stored block
+    const int64_t until = storage->now + 20 * kDay;
+    setBlock(image, 1, bt::noise(kBlock, 71));
+    setBlock(image, 3, Bytes(image.begin(), image.begin() + kBlock));
+    const Result result = write(kSecond, heldInfo(image.size(), until, kFirst + "/disk", true), image,
+                                {{kBlock, 2 * kBlock}, {3 * kBlock, 4 * kBlock}});
+    ASSERT_TRUE(result.done);
+    EXPECT_EQ(result.newBlocks, 1u);
+    EXPECT_EQ(indexUntil(kSecond), until);
+    EXPECT_EQ(blocksUntil(kSecond), std::set<int64_t>{until});
+
+    // The blocks that only the full names are as they were, apart from the one the incremental took over
+    std::set<int64_t> ofFull = blocksUntil(kFirst);
+    EXPECT_EQ(ofFull, (std::set<int64_t>{0, until}));
+    EXPECT_EQ(readChain({kFirst, kSecond}), image);
+}
+
+TEST_P(BlockHoldTest, TheHoldOfAStoredBackupCoversItsBlocks)
+{
+    const Bytes image = diskImage();
+    ASSERT_TRUE(writeFull(kFirst, image).done);
+    Bytes changed = image;
+    setBlock(changed, 1, bt::noise(kBlock, 72));
+    ASSERT_TRUE(writeFull(kSecond, changed).done);
+
+    const int64_t until = storage->now + 20 * kDay;
+    ASSERT_TRUE(manager->updateRetentionUntil(kFirst, "disk", Abr::ImmutabilityMode::GOVERNANCE, until));
+    EXPECT_EQ(indexUntil(kFirst), until);
+    EXPECT_EQ(blocksUntil(kFirst), std::set<int64_t>{until});
+    EXPECT_EQ(blocksUntil(kSecond), (std::set<int64_t>{0, until})) << "the block that only it names is not held";
+
+    // A later moment for the other backup moves the blocks they share forward, and none back
+    const int64_t later = storage->now + 40 * kDay;
+    ASSERT_TRUE(manager->updateRetentionUntil(kSecond, "disk", Abr::ImmutabilityMode::GOVERNANCE, later));
+    EXPECT_EQ(blocksUntil(kSecond), std::set<int64_t>{later});
+    EXPECT_EQ(blocksUntil(kFirst), (std::set<int64_t>{until, later}));
+
+    // A backup that lacks a block is not given a hold it could not keep
+    ASSERT_TRUE(writeFull(kThird, image).done);
+    for (const Abr::BlockRecord &record : namedIn(kFirst)) {
+        if (storage->heldUntil(keyOf(record)) == until) {
+            storage->hide(keyOf(record));
+        }
+    }
+    ut::CerrCapture cerr;
+    EXPECT_FALSE(manager->updateRetentionUntil(kThird, "disk", Abr::ImmutabilityMode::GOVERNANCE, later));
+    EXPECT_TRUE(cerr.contains("cannot be held")) << cerr.text();
+    EXPECT_EQ(indexUntil(kThird), 0);
+}
+
+TEST_P(BlockBackupTest, AStorageWithoutHoldsRefusesAHeldBackup)
+{
+    if (GetParam().s3) {
+        GTEST_SKIP() << "a bucket without Object Lock says so when it is opened";
+    }
+    const Bytes image = diskImage();
+    Abr::BackupInfo info = infoFor(image.size(), "", false);
+    info.m_immutabilityMode = Abr::ImmutabilityMode::GOVERNANCE;
+    info.m_immutabilityUntil = static_cast<int64_t>(time(nullptr)) + 3600;
+    ut::CerrCapture cerr;
+    const Result result = write(kFirst, info, image, {{0, image.size()}});
+    EXPECT_FALSE(result.created);
+    EXPECT_TRUE(cerr.contains("holds no block against deletion")) << cerr.text();
+    EXPECT_FALSE(indexExists(kFirst));
 }
