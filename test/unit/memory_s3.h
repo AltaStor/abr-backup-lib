@@ -92,6 +92,30 @@ namespace ut
         // Changes one bit of the next part that arrives
         bool damagesNextPart = false;
 
+        // Takes a write to a stored name that asks to be taken only for a free one, as Garage does
+        bool ignoresIfNoneMatch = false;
+
+        // Keeps no SHA-256 of an object that was written with one
+        bool forgetsSha256 = false;
+
+        // How many writes of whole objects arrived for each key, refused ones included
+        std::map<std::string, int> puts;
+
+        // The headers of the last write of a whole object that was taken
+        Aws::Http::HeaderValueCollection lastPutHeaders;
+
+        // Stores an object as a program would that knows nothing of checksums and metadata
+        void addPlain(const std::string &key, const std::string &body)
+        {
+            add(key, body, false);
+        }
+
+        // The metadata of the newest version of an object, for a test that changes what the storage tells of it
+        std::map<std::string, std::string> &metadata(const std::string &key)
+        {
+            return m_objects.at(key).back().metadata;
+        }
+
         // Puts the body of one object in the place of another one's, with the checksum it was stored with
         void replace(const std::string &key, const std::string &by)
         {
@@ -102,6 +126,12 @@ namespace ut
         std::string &body(const std::string &key)
         {
             return m_objects.at(key).back().body;
+        }
+
+        // Puts a delete marker on an object of a bucket with versions, which hides it
+        void hide(const std::string &key)
+        {
+            add(key, "", true);
         }
 
         // Puts the newest version of an object under Object Lock, so that it cannot be deleted
@@ -155,8 +185,7 @@ namespace ut
                 --refusedCompletions;
                 fail(*response, HttpResponseCode::SERVICE_UNAVAILABLE, "SlowDown");
             } else if (method == HttpMethod::HTTP_PUT && query.empty()) {
-                add(key, bodyOf(*request), false);
-                response->SetResponseCode(HttpResponseCode::OK);
+                put(key, *request, *response);
             } else if (method == HttpMethod::HTTP_PUT && query.count("uploadId")) {
                 addPart(m_uploads[key], *request, *response);
             } else if (method == HttpMethod::HTTP_POST && query.count("uploadId")) {
@@ -205,6 +234,8 @@ namespace ut
             bool held = false;
             Aws::String crc32c; // as a HEAD request tells it
             bool crcOfWholeObject = false;
+            Aws::String sha256; // as the write gave it, in Base64
+            std::map<std::string, std::string> metadata; // by name, without the x-amz-meta- before it
         };
 
         // What the pending upload of a key holds so far
@@ -323,6 +354,44 @@ namespace ut
             versions.push_back({ versioned ? "v" + std::to_string(++m_lastId) : "", body, deleteMarker });
         }
 
+        // A write of a whole object: taken only for a free name when it asks for that, and only with data that
+        // matches the SHA-256 it names
+        void put(const std::string &key, const Request &request, Response &response)
+        {
+            const std::string metaPrefix = "x-amz-meta-";
+            const std::string body = bodyOf(request);
+            ++puts[key];
+
+            const auto object = m_objects.find(key);
+            const bool stored = object != m_objects.end() && !object->second.back().deleteMarker;
+            if (stored && request.HasHeader("if-none-match") && !ignoresIfNoneMatch) {
+                fail(response, Aws::Http::HttpResponseCode::PRECONDITION_FAILED, "PreconditionFailed");
+                return;
+            }
+
+            Aws::String sha256;
+            if (request.HasHeader("x-amz-checksum-sha256")) {
+                sha256 = request.GetHeaderValue("x-amz-checksum-sha256");
+                const Aws::String data(body.data(), body.size());
+                if (sha256 != Aws::Utils::HashingUtils::Base64Encode(Aws::Utils::HashingUtils::CalculateSHA256(data))) {
+                    fail(response, Aws::Http::HttpResponseCode::BAD_REQUEST, "BadDigest");
+                    return;
+                }
+            }
+
+            add(key, body, false);
+            Version &version = m_objects[key].back();
+            version.sha256 = forgetsSha256 ? "" : sha256;
+            for (const auto &header : request.GetHeaders()) {
+                const std::string name = header.first.c_str();
+                if (name.compare(0, metaPrefix.size(), metaPrefix) == 0) {
+                    version.metadata[name.substr(metaPrefix.size())] = header.second.c_str();
+                }
+            }
+            lastPutHeaders = request.GetHeaders();
+            response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
+        }
+
         static std::string bodyOf(const Request &request)
         {
             if (!request.GetContentBody()) {
@@ -377,6 +446,12 @@ namespace ut
                         response.AddHeader("x-amz-checksum-type", "FULL_OBJECT");
                     }
                 }
+                if (!newest.sha256.empty() && request.HasHeader("x-amz-checksum-mode")) {
+                    response.AddHeader("x-amz-checksum-sha256", newest.sha256);
+                }
+            }
+            for (const auto &item : newest.metadata) {
+                response.AddHeader(("x-amz-meta-" + item.first).c_str(), item.second.c_str());
             }
             if (!newest.id.empty()) {
                 response.AddHeader("x-amz-version-id", newest.id.c_str());

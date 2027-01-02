@@ -43,40 +43,19 @@ namespace
         return error ? std::generic_category().message(error) : std::string("unknown error");
     }
 
-    // Whether a path may name a folder inside of a repository: parts joined with '/', none of them empty, a step
-    // up or a step nowhere, and none with a character that means something else to a file system
-    bool isInsidePath(const std::string &path)
-    {
-        if (path.empty()) {
-            return false;
-        }
-        size_t start = 0;
-        while (start <= path.size()) {
-            const size_t end = std::min(path.find('/', start), path.size());
-            const std::string part = path.substr(start, end - start);
-            if (part.empty() || part == "." || part == "..") {
-                return false;
-            }
-            for (const unsigned char c : part) {
-                if (c < 0x20 || c == 0x7f || c == '\\') {
-                    return false;
-                }
-#ifdef _WIN32
-                // A colon names a drive or a stream of a file there
-                if (c == ':') {
-                    return false;
-                }
-#endif
-            }
-            start = end + 1;
-        }
-        return true;
-    }
-
     // The folder a path inside of a repository stands for, or an empty path for one that may not stand there
     fs::path folderIn(const std::string &repository, const std::string &inside)
     {
-        return isInsidePath(inside) ? fs::path(repository) / fs::path(inside) : fs::path();
+        if (!Abr::isRepositoryPath(inside)) {
+            return fs::path();
+        }
+#ifdef _WIN32
+        // A colon names a drive or a stream of a file there
+        if (inside.find(':') != std::string::npos) {
+            return fs::path();
+        }
+#endif
+        return fs::path(repository) / fs::path(inside);
     }
 
     // Writes a whole file that must not be there yet. exists tells a name that is taken from any other failure.
@@ -347,23 +326,10 @@ bool Abr::FileBlockStore::readCounter(uint64_t &counter, std::string &error)
     if (!found) {
         return true;
     }
-
-    // Digits and one line feed, and nothing else
-    size_t digits = 0;
-    uint64_t value = 0;
-    bool valid = true;
-    while (digits < content.size() && content[digits] >= '0' && content[digits] <= '9') {
-        const uint64_t digit = content[digits] - '0';
-        valid = valid && value <= (UINT64_MAX - digit) / 10;
-        value = value * 10 + digit;
-        ++digits;
-    }
-    valid = valid && digits > 0 && digits + 1 == content.size() && content[digits] == '\n';
-    if (!valid) {
+    if (!parseStoreCounter(content.data(), content.size(), counter)) {
         error = "'" + place.string() + "' does not hold a counter";
         return false;
     }
-    counter = value;
     return true;
 }
 

@@ -49,6 +49,7 @@ add_executable(abr_unit_tests
     test_store_description.cpp
     test_index2.cpp
     test_file_block_store.cpp
+    test_s3_block_store.cpp
 )
 
 target_include_directories(abr_unit_tests

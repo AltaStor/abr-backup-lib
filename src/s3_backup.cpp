@@ -45,7 +45,10 @@
 
 #include "crc32c/crc32c.h"
 
-namespace
+#include "s3_util.h"
+
+// What the S3 backend needs around its requests. The block store on S3 takes some of it, see s3_util.h.
+namespace Abr::S3Util
 {
     // Long enough for TCP to send a lost SYN again after 1 and 3 s. With the SDK's three attempts, an endpoint that
     // does not answer still fails within the 30 s callers give a listing.
@@ -174,7 +177,14 @@ namespace
         const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(waited).count();
         return seconds < 10 ? "" : " (tried for " + std::to_string(seconds) + " s)";
     }
+
+    Aws::IOStream *newReadStream(void *pData, size_t size)
+    {
+        return Aws::New<ReadStream>("ReadStream", pData, size);
+    }
 }
+
+using namespace Abr::S3Util;
 
 namespace Abr
 {

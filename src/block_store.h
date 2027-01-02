@@ -11,6 +11,7 @@
 
 #include "abr_block_format.h"
 #include "block_codec.h"
+#include "store_description.h"
 
 namespace Abr
 {
@@ -62,9 +63,30 @@ namespace Abr
         virtual bool put(const BlockName &name, const void *object, size_t length, BlockWrite &written,
                          std::string &error) = 0;
 
+        // Stores the object of a block under a name that is stored already, for a stored object that turned out not
+        // to be the block. Where the storage keeps versions, the object lands on top and the stored one stays.
+        // A store of checked blocks has nothing to put right and refuses.
+        virtual bool putOver(const BlockName &, const void *, size_t, std::string &error)
+        {
+            error = "a block of this store is not written again";
+            return false;
+        }
+
         // Reads the object of a name. found is false for a name that is not stored, which is no failure.
         // An object longer than maxLength is no block of the store and fails the call.
         virtual bool get(const BlockName &name, size_t maxLength, std::vector<uint8_t> &object, bool &found,
                          std::string &error) = 0;
     };
+
+    // Whether a path may name a folder inside of a repository: parts joined with '/', none of them empty, a step up
+    // or a step nowhere, and none with a backslash or a control character
+    bool isRepositoryPath(const std::string &path);
+
+    // The number a counter file holds: decimal digits and one line feed. False for anything else.
+    bool parseStoreCounter(const uint8_t *text, size_t length, uint64_t &counter);
+
+    // Reads the description of a store and checks it: that this version reads it, and that the store is the one
+    // its folder is named after. storePath is the folder of the store.
+    bool readStoreInfo(IBlockStore &store, const std::string &storePath, StoreDescription &description,
+                       StoreInfo &info, std::string &error);
 }
