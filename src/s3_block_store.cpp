@@ -373,3 +373,123 @@ bool Abr::S3BlockStore::get(const BlockName &name, size_t maxLength, std::vector
     }
     return read(keyOf(name), maxLength, object, found, error);
 }
+
+Abr::S3BlockStoreParams Abr::S3RepositoryIo::paramsFor(const std::string &store)
+{
+    S3BlockStoreParams params;
+    params.client = m_manager.getS3Client();
+    params.retry = &m_manager.getRetry();
+    params.bucket = m_manager.getFolder();
+    params.store = store;
+    return params;
+}
+
+bool Abr::S3RepositoryIo::readPiece(const std::string &name, uint64_t offset, size_t length, void *buffer,
+                                    size_t &got, bool &found, std::string &error)
+{
+    got = 0;
+    found = false;
+    if (!isRepositoryPath(name) || length == 0) {
+        error = "'" + name + "' cannot be read from a bucket: it is no path of a file, or no bytes are asked for";
+        return false;
+    }
+
+    Aws::S3::Model::GetObjectRequest request;
+    request.SetBucket(m_manager.getFolder());
+    request.SetKey(name);
+    request.SetRange("bytes=" + std::to_string(offset) + "-" + std::to_string(offset + length - 1));
+    // Each attempt gets a stream of its own, and so writes from the start of the buffer
+    request.SetResponseStreamFactory([buffer, length] { return S3Util::newReadStream(buffer, length); });
+
+    Aws::S3::Model::GetObjectOutcome outcome;
+    std::chrono::milliseconds waited{0};
+    const AttemptResult result = m_manager.getRetry().run([&] {
+        outcome = m_manager.getS3Client()->GetObject(request);
+        return attemptResult(outcome);
+    }, nullptr, &waited);
+
+    if (result != AttemptResult::Done) {
+        if (isStatus(outcome.GetError(), Aws::Http::HttpResponseCode::NOT_FOUND)) {
+            return true;
+        }
+        found = true;
+        // A piece that starts at the end of the object, or after it
+        if (isStatus(outcome.GetError(), Aws::Http::HttpResponseCode::REQUESTED_RANGE_NOT_SATISFIABLE)) {
+            return true;
+        }
+        error = "failed to read '" + name + "': " + std::string(outcome.GetError().GetMessage().c_str())
+            + S3Util::triedFor(waited);
+        return false;
+    }
+
+    found = true;
+    const auto received = static_cast<std::streamoff>(outcome.GetResult().GetBody().tellp());
+    if (received < 0 || static_cast<size_t>(received) > length) {
+        error = "the storage sent more of '" + name + "' than the " + std::to_string(length) + " bytes asked for";
+        return false;
+    }
+    got = static_cast<size_t>(received);
+    return true;
+}
+
+bool Abr::S3RepositoryIo::writeNew(const std::string &name, const void *data, size_t length, bool &exists,
+                                   std::string &error)
+{
+    exists = false;
+    if (!isRepositoryPath(name)) {
+        error = "'" + name + "' is no path of a file in a bucket";
+        return false;
+    }
+
+    // Asked first, since not every storage refuses a write to a stored name. Only a storage that says there is no
+    // such object makes the name free.
+    Aws::S3::Model::HeadObjectRequest head;
+    head.SetBucket(m_manager.getFolder());
+    head.SetKey(name);
+    Aws::S3::Model::HeadObjectOutcome known;
+    std::chrono::milliseconds waited{0};
+    m_manager.getRetry().run([&] {
+        known = m_manager.getS3Client()->HeadObject(head);
+        return attemptResult(known);
+    }, nullptr, &waited);
+    if (known.IsSuccess()) {
+        exists = true;
+        error = "'" + name + "' exists";
+        return false;
+    }
+    if (!isStatus(known.GetError(), Aws::Http::HttpResponseCode::NOT_FOUND)) {
+        error = "the storage did not tell whether '" + name + "' exists: "
+            + std::string(known.GetError().GetMessage().c_str()) + S3Util::triedFor(waited);
+        return false;
+    }
+
+    S3BlockStore sender(paramsFor(name));
+    switch (sender.send(name, data, length, true, false, error)) {
+    case S3BlockStore::Sent::STORED:
+        return true;
+    case S3BlockStore::Sent::NAME_TAKEN:
+        exists = true;
+        error = "'" + name + "' exists";
+        return false;
+    default:
+        return false;
+    }
+}
+
+bool Abr::S3RepositoryIo::remove(const std::string &name, std::string &error)
+{
+    if (!isRepositoryPath(name)) {
+        error = "'" + name + "' is no path of a file in a bucket";
+        return false;
+    }
+    if (!m_manager.deleteFile(name)) {
+        error = "failed to delete '" + name + "'";
+        return false;
+    }
+    return true;
+}
+
+std::shared_ptr<Abr::IBlockStore> Abr::S3RepositoryIo::openBlockStore(const std::string &store, const std::string &)
+{
+    return std::make_shared<S3BlockStore>(paramsFor(store));
+}

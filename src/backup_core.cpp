@@ -5,6 +5,7 @@
 //
 
 #include "backup_core.h"
+#include "abr_block_format.h"
 #include "crc32c_combine.h"
 #include <iostream>
 #include <memory>
@@ -922,6 +923,11 @@ bool Abr::RestoreCore::readHeader(Handle hIndexFile, const std::string &indexPat
         return false;
     }
 
+    if (indexHeader.version == Abr::INDEX_FILE_VERSION_2) {
+        m_isVersion2 = true;
+        return false;
+    }
+
     if (indexHeader.version != Abr::INDEX_FILE_VERSION) {
         std::cerr << "Invalid index file version in file " << indexPath << std::endl;
         return false;
@@ -942,6 +948,7 @@ bool Abr::RestoreCore::readHeader(Handle hIndexFile, const std::string &indexPat
         indexHeader.header_crc32c = savedHeaderCrc;
     }
 
+    m_info.formatVersion = 1;
     m_info.sectorSize = indexHeader.sector_size;
     m_info.phySectorSize = indexHeader.phy_sector_size;
     m_info.maxDataBlock = indexHeader.max_data_block;

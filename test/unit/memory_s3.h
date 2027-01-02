@@ -95,6 +95,10 @@ namespace ut
         // Takes a write to a stored name that asks to be taken only for a free one, as Garage does
         bool ignoresIfNoneMatch = false;
 
+        // The most keys one answer to a listing holds, and how many such requests arrived
+        size_t listedAtOnce = 1000;
+        int listings = 0;
+
         // Keeps no SHA-256 of an object that was written with one
         bool forgetsSha256 = false;
 
@@ -166,8 +170,12 @@ namespace ut
                     response->SetResponseCode(HttpResponseCode::OK);
                     writeBody(*response, "<ListMultipartUploadsResult/>");
                 } else if (method == HttpMethod::HTTP_GET && query.count("list-type")) {
-                    const auto prefix = query.find("prefix");
-                    list(prefix == query.end() ? "" : prefix->second.c_str(), *response);
+                    const auto value = [&](const char *name) {
+                        const auto found = query.find(name);
+                        return found == query.end() ? std::string() : std::string(found->second.c_str());
+                    };
+                    // A listing that goes on starts behind the last key it gave, which is its token here
+                    list(value("prefix"), std::max(value("start-after"), value("continuation-token")), *response);
                 } else {
                     refuse(*request, *response);
                 }
@@ -459,13 +467,25 @@ namespace ut
             writeBody(response, body);
         }
 
-        void list(const std::string &prefix, Response &response) const
+        void list(const std::string &prefix, const std::string &after, Response &response)
         {
+            ++listings;
             std::string contents;
+            std::string last;
+            size_t given = 0;
             for (const auto &object : m_objects) {
-                if (object.first.compare(0, prefix.size(), prefix) == 0 && !object.second.back().deleteMarker) {
-                    contents += "<Contents><Key>" + object.first + "</Key></Contents>";
+                if (object.first.compare(0, prefix.size(), prefix) != 0 || object.second.back().deleteMarker
+                    || (!after.empty() && object.first <= after)) {
+                    continue;
                 }
+                if (given == listedAtOnce) {
+                    contents += "<IsTruncated>true</IsTruncated><NextContinuationToken>" + last
+                        + "</NextContinuationToken>";
+                    break;
+                }
+                contents += "<Contents><Key>" + object.first + "</Key></Contents>";
+                last = object.first;
+                ++given;
             }
             response.SetResponseCode(Aws::Http::HttpResponseCode::OK);
             writeBody(response, "<ListBucketResult>" + contents + "</ListBucketResult>");

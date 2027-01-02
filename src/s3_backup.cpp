@@ -45,6 +45,8 @@
 
 #include "crc32c/crc32c.h"
 
+#include "block_restore.h"
+#include "s3_block_store.h"
 #include "s3_util.h"
 
 // What the S3 backend needs around its requests. The block store on S3 takes some of it, see s3_util.h.
@@ -915,10 +917,16 @@ bool Abr::S3BackupManager::openBackup(const std::string &path, const std::string
 {
     std::shared_ptr<S3BackupManager> self = shared_from_this();
     auto backup = std::make_shared<S3Restore>(self);
+    std::shared_ptr<BlockRestore> blocks;
 
     if (!backup->open(path, name, decryptionKey)) {
-        std::cerr << "Failed to open backup " << name << " in " << path << std::endl;
-        return false;
+        if (backup->isVersion2()) {
+            blocks = std::make_shared<BlockRestore>(self, std::make_shared<S3RepositoryIo>(*this));
+        }
+        if (!blocks || !blocks->open(path, name, decryptionKey)) {
+            std::cerr << "Failed to open backup " << name << " in " << path << std::endl;
+            return false;
+        }
     }
 
     // A backup keeps no record of its own retention, so it is read back from the
@@ -930,6 +938,11 @@ bool Abr::S3BackupManager::openBackup(const std::string &path, const std::string
     int64_t until = 0;
 
     readBackupRetention(join_backup_path(path, name) + Abr::INDEX_FILE_EXT, mode, days, &until);
+    if (blocks) {
+        blocks->setImmutability(mode, days, until);
+        pRestore = blocks;
+        return true;
+    }
     backup->setImmutability(mode, days, until);
 
     pRestore = backup;
@@ -941,11 +954,15 @@ bool Abr::S3BackupManager::readBackupInfo(const std::string &path, const std::st
 {
     S3Restore backup(shared_from_this());
 
-    if (!backup.readInfo(path, name)) {
-        return false;
+    if (backup.readInfo(path, name)) {
+        info = backup.getInfo();
+    } else {
+        BlockRestore blocks(shared_from_this(), std::make_shared<S3RepositoryIo>(*this));
+        if (!backup.isVersion2() || !blocks.readInfo(path, name)) {
+            return false;
+        }
+        info = blocks.getInfo();
     }
-
-    info = backup.getInfo();
 
     // The index object stands for the backup here too, as when a backup is opened
     readBackupRetention(join_backup_path(path, name) + Abr::INDEX_FILE_EXT, info.m_immutabilityMode,
@@ -1056,8 +1073,10 @@ bool Abr::S3BackupManager::listNames(const std::string &path, bool recursive, st
 
     const std::string indexExt = Abr::INDEX_FILE_EXT;
     const std::string metaExt = Abr::META_FILE_EXT;
+    const std::string blocksFolder = std::string("/") + Abr::BLOCKS_FOLDER + "/";
     std::map<std::string, StoredName> found;
     Aws::String continuationToken;
+    bool listOn = false;
 
     do {
         if (!continuationToken.empty()) {
@@ -1070,12 +1089,22 @@ bool Abr::S3BackupManager::listNames(const std::string &path, bool recursive, st
             return false;
         }
 
+        // A block store may hold millions of objects, and none of them is a name to list. The listing goes on behind
+        // it: the keys of a folder ".blocks/" all come before ".blocks0", since '0' follows '/'.
+        std::string behindStore;
+
         for (const auto &object : outcome.GetResult().GetContents()) {
             std::string key = object.GetKey();
             if (key.compare(0, prefix.length(), prefix) != 0) {
                 continue;
             }
             key.erase(0, prefix.length());
+
+            const size_t inside = ("/" + key).find(blocksFolder);
+            if (recursive && inside != std::string::npos) {
+                behindStore = prefix + key.substr(0, inside + blocksFolder.length() - 2) + "0";
+                break;
+            }
 
             bool index = false;
             bool meta = false;
@@ -1101,7 +1130,15 @@ bool Abr::S3BackupManager::listNames(const std::string &path, bool recursive, st
         }
 
         continuationToken = outcome.GetResult().GetNextContinuationToken();
-    } while (!continuationToken.empty());
+        if (!behindStore.empty()) {
+            request = Aws::S3::Model::ListObjectsV2Request();
+            request.WithBucket(m_folder).WithPrefix(prefix).WithStartAfter(behindStore);
+            continuationToken.clear();
+            listOn = true;
+        } else {
+            listOn = !continuationToken.empty();
+        }
+    } while (listOn);
 
     for (auto &item : found) {
         names.push_back(item.second);

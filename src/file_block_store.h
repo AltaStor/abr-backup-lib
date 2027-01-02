@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "block_store.h"
+#include "repository_io.h"
 
 namespace Abr
 {
@@ -78,5 +79,31 @@ namespace Abr
 
         std::mutex m_foldersLock;
         std::set<std::filesystem::path> m_folders;
+    };
+
+    //
+    // The files of a repository in a folder.
+    // A file is written under the name it has with ".tmp" after it, flushed, and given its own name only then, as
+    // the index of a backup of version 1 is. So a second writer of the same file finds the first one at work.
+    //
+    class FileRepositoryIo : public IRepositoryIo
+    {
+    public:
+        explicit FileRepositoryIo(const std::string &repository)
+            : m_repository(repository)
+        {}
+
+        bool readPiece(const std::string &name, uint64_t offset, size_t length, void *buffer, size_t &got, bool &found,
+                       std::string &error) override;
+
+        bool writeNew(const std::string &name, const void *data, size_t length, bool &exists,
+                      std::string &error) override;
+
+        bool remove(const std::string &name, std::string &error) override;
+
+        std::shared_ptr<IBlockStore> openBlockStore(const std::string &store, const std::string &session) override;
+
+    private:
+        std::string m_repository;
     };
 }

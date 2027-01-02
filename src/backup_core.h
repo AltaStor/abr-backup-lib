@@ -155,6 +155,10 @@ namespace Abr
         // the object serves no other call.
         bool readInfo(const std::string &path, const std::string &name);
 
+        // Whether open() or readInfo() failed because the index is one of format version 2, which is read elsewhere.
+        // Nothing was reported then.
+        bool isVersion2() const { return m_isVersion2; }
+
         // Takes the digest of an index file without a look at what it holds
         bool readIndexDigest(const std::string &path, const std::string &name, std::string &digest);
 
@@ -260,5 +264,7 @@ namespace Abr
         uint8_t m_cryptoIV[16];
 
         KeyCheck m_keyCheck = KeyCheck::NOT_CHECKED;
+
+        bool m_isVersion2 = false;
     };    
 }

@@ -129,11 +129,25 @@ namespace
     TEST_F(RestoreCoreTest, OpenFailsOnAnUnknownFormatVersion)
     {
         buildDefaultBackup();
-        patchHeader<uint16_t>(offsetof(Abr::IndexHeader, version), Abr::INDEX_FILE_VERSION + 1);
+        patchHeader<uint16_t>(offsetof(Abr::IndexHeader, version), 3);
 
         ut::CerrCapture cerr;
-        EXPECT_FALSE(newRestore()->open(kPath, kName));
+        auto restore = newRestore();
+        EXPECT_FALSE(restore->open(kPath, kName));
+        EXPECT_FALSE(restore->isVersion2());
         EXPECT_TRUE(cerr.contains("Invalid index file version")) << cerr.text();
+    }
+
+    TEST_F(RestoreCoreTest, OpenLeavesAnIndexOfVersionTwoToItsOwnReaderWithoutAReport)
+    {
+        buildDefaultBackup();
+        patchHeader<uint16_t>(offsetof(Abr::IndexHeader, version), 2);
+
+        ut::CerrCapture cerr;
+        auto restore = newRestore();
+        EXPECT_FALSE(restore->open(kPath, kName));
+        EXPECT_TRUE(restore->isVersion2());
+        EXPECT_EQ(cerr.text(), "");
     }
 
     TEST_F(RestoreCoreTest, OpenFailsOnHeaderFlagsItDoesNotKnow)

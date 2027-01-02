@@ -75,6 +75,18 @@ namespace Abr
         // The index holds a checksum of every chunk, so a caller that keeps this value apart from the backup can tell
         // the backup from another one and from a changed one.
         std::string indexDigest;
+
+        // The format version of the backup: 2 for one whose blocks are in a block store, 1 or 0 for any other
+        uint8_t formatVersion;
+
+        // The rest is set for a backup of format version 2 only.
+        // The paths are those from the top of the repository, with '/' between their parts.
+
+        uint32_t blockSize; // size of its blocks in bytes
+
+        std::string store; // folder of the block store
+
+        std::string parent; // path and name of the backup that an incremental builds on
     };
 
     // What comparing the data file with the index found out, without a read of the file
@@ -160,6 +172,21 @@ namespace Abr
         // Whether the key given on opening is the key of the backup.
         // A backup opened with a key that does not match stays open for everything but its data.
         virtual KeyCheck keyCheck() { return KeyCheck::NOT_CHECKED; }
+
+        // Whether checkDataRange() cannot look at the data without the key of the backup. It then only tells that
+        // a block is stored and says of itself what it should, so what it finds intact is not proven to be.
+        virtual bool checksNeedKey() { return false; }
+
+        // Whether this backup was made from the one that comes before it in a chain. reason says why not.
+        // Backups of format version 1 do not record it, so for them it is only told that both have that version.
+        virtual bool buildsOn(IRestore &parent, std::string &reason)
+        {
+            if (parent.getInfo().formatVersion >= 2) {
+                reason = "the backup before it has another format version";
+                return false;
+            }
+            return true;
+        }
 
         virtual bool close() = 0;
 

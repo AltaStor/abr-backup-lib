@@ -34,6 +34,8 @@ namespace fs = std::filesystem;
 #include "file_backup.h"
 #include "abr_backup_format.h"
 #include "backup_core.h"
+#include "block_restore.h"
+#include "file_block_store.h"
 #include "file_util.h"
 
 namespace Abr
@@ -514,6 +516,13 @@ bool Abr::FileBackupManager::openBackup(const std::string &path, const std::stri
     auto backup = std::make_shared<FileRestore>(self);
 
     if (!backup->open(path, name, decryptionKey)) {
+        if (backup->isVersion2()) {
+            auto blocks = std::make_shared<BlockRestore>(self, std::make_shared<FileRepositoryIo>(getFolder()));
+            if (blocks->open(path, name, decryptionKey)) {
+                pRestore = blocks;
+                return true;
+            }
+        }
         std::cerr << "Failed to open backup " << name << " in " << path << std::endl;
         return false;
     }
@@ -528,7 +537,12 @@ bool Abr::FileBackupManager::readBackupInfo(const std::string &path, const std::
     FileRestore backup(shared_from_this());
 
     if (!backup.readInfo(path, name)) {
-        return false;
+        BlockRestore blocks(shared_from_this(), std::make_shared<FileRepositoryIo>(getFolder()));
+        if (!backup.isVersion2() || !blocks.readInfo(path, name)) {
+            return false;
+        }
+        info = blocks.getInfo();
+        return true;
     }
 
     info = backup.getInfo();
@@ -679,6 +693,11 @@ bool Abr::FileBackupManager::listNames(const std::string &path, bool recursive, 
     if (recursive) {
         fs::recursive_directory_iterator it(base, fs::directory_options::none, ec);
         for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            // A block store may hold millions of files, and none of them is a name to list
+            if (it->path().filename() == Abr::BLOCKS_FOLDER) {
+                it.disable_recursion_pending();
+                continue;
+            }
             note(*it);
             failed = it->path();
         }

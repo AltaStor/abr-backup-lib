@@ -8,6 +8,7 @@
 #include <string>
 
 #include "block_store.h"
+#include "repository_io.h"
 #include "s3_backup.h"
 
 namespace Abr
@@ -80,5 +81,35 @@ namespace Abr
         std::string m_problem;
 
         friend bool createS3BlockStore(const S3BlockStoreParams &, const StoreDescription &, std::string &);
+        friend class S3RepositoryIo;
+    };
+
+    //
+    // The files of a repository in an S3 bucket. A file is one object, written with one request that the storage
+    // takes only where there is none, with its SHA-256.
+    //
+    class S3RepositoryIo : public IRepositoryIo
+    {
+    public:
+        // The manager of the bucket outlives the object
+        explicit S3RepositoryIo(S3BackupManager &manager)
+            : m_manager(manager)
+        {}
+
+        bool readPiece(const std::string &name, uint64_t offset, size_t length, void *buffer, size_t &got, bool &found,
+                       std::string &error) override;
+
+        bool writeNew(const std::string &name, const void *data, size_t length, bool &exists,
+                      std::string &error) override;
+
+        bool remove(const std::string &name, std::string &error) override;
+
+        // Every writer of a bucket writes into the store, so the session has no folder of its own for blocks
+        std::shared_ptr<IBlockStore> openBlockStore(const std::string &store, const std::string &session) override;
+
+    private:
+        S3BlockStoreParams paramsFor(const std::string &store);
+
+        S3BackupManager &m_manager;
     };
 }

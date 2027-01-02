@@ -93,6 +93,16 @@ bool Abr::buildChainPlan(const std::vector<std::shared_ptr<IRestore>>& backups, 
     plan.clear();
     total = 0;
 
+    // A backup that records what it was made from refuses any other one before it
+    for (size_t i = 1; i < backups.size(); ++i) {
+        std::string reason;
+        if (!backups[i]->buildsOn(*backups[i - 1], reason)) {
+            std::cerr << "Error: backup '" << backupName(names, i) << "' does not build on '"
+                      << backupName(names, i - 1) << "': " << reason << "\n";
+            return false;
+        }
+    }
+
     CoveredRanges covered;
     std::vector<CoveredRanges::Gap> gaps;
 

@@ -430,3 +430,122 @@ bool Abr::FileBlockStore::get(const BlockName &name, size_t maxLength, std::vect
     object.clear();
     return true;
 }
+
+bool Abr::FileRepositoryIo::readPiece(const std::string &name, uint64_t offset, size_t length, void *buffer,
+                                      size_t &got, bool &found, std::string &error)
+{
+    got = 0;
+    found = false;
+    const fs::path place = folderIn(m_repository, name);
+    if (place.empty()) {
+        error = "'" + name + "' is no path of a file in a repository";
+        return false;
+    }
+
+    errno = 0;
+    FILE *file = fopen(place.string().c_str(), "rb");
+    if (!file) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return true;
+        }
+        error = "failed to open '" + place.string() + "': " + errnoText(errno);
+        return false;
+    }
+    found = true;
+
+#ifdef _WIN32
+    const bool placed = _fseeki64(file, static_cast<long long>(offset), SEEK_SET) == 0;
+#else
+    const bool placed = fseeko(file, static_cast<off_t>(offset), SEEK_SET) == 0;
+#endif
+    while (placed && got < length) {
+        const size_t more = fread(static_cast<char *>(buffer) + got, 1, length - got, file);
+        if (more == 0) {
+            break;
+        }
+        got += more;
+    }
+    const bool failed = !placed || ferror(file) != 0;
+    const int readError = errno;
+    fclose(file);
+
+    if (failed) {
+        error = "failed to read '" + place.string() + "': " + errnoText(readError);
+        return false;
+    }
+    return true;
+}
+
+bool Abr::FileRepositoryIo::writeNew(const std::string &name, const void *data, size_t length, bool &exists,
+                                     std::string &error)
+{
+    exists = false;
+    const fs::path place = folderIn(m_repository, name);
+    if (place.empty()) {
+        error = "'" + name + "' is no path of a file in a repository";
+        return false;
+    }
+
+    std::error_code ec;
+    if (fs::exists(place, ec)) {
+        exists = true;
+        error = "'" + place.string() + "' exists";
+        return false;
+    }
+    if (!FileUtil::createProtectedDirectories(place.parent_path(), ec)) {
+        error = "failed to create the folder '" + place.parent_path().string() + "': " + ec.message();
+        return false;
+    }
+
+    // Every run writes the file under the same name, so a second run finds the file of the first and stops
+    const fs::path written = place.string() + UNFINISHED_EXT;
+    std::string problem;
+    bool noFolder = false;
+    if (!writeNewFile(written, data, length, exists, noFolder, problem)) {
+        error = exists ? "'" + written.string() + "' exists: another run is writing this file, or one that did not "
+                             + "finish left it"
+                       : "failed to write '" + written.string() + "': " + problem;
+        return false;
+    }
+
+    bool inPlace = false;
+    const bool placed = FileUtil::flushFile(written.string(), problem)
+        && FileUtil::putInPlace(written.string(), place.string(), inPlace, problem);
+    if (!inPlace) {
+        exists = fs::exists(place, ec);
+        fs::remove(written, ec);
+        error = exists ? "'" + place.string() + "' exists" : "failed to write '" + place.string() + "': " + problem;
+        return false;
+    }
+    if (!placed) {
+        error = "failed to flush '" + place.string() + "': " + problem;
+        return false;
+    }
+    return true;
+}
+
+bool Abr::FileRepositoryIo::remove(const std::string &name, std::string &error)
+{
+    const fs::path place = folderIn(m_repository, name);
+    if (place.empty()) {
+        error = "'" + name + "' is no path of a file in a repository";
+        return false;
+    }
+    std::error_code ec;
+    fs::remove(place, ec);
+    if (ec) {
+        error = "failed to delete '" + place.string() + "': " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+std::shared_ptr<Abr::IBlockStore> Abr::FileRepositoryIo::openBlockStore(const std::string &store,
+                                                                       const std::string &session)
+{
+    FileBlockStoreParams params;
+    params.repository = m_repository;
+    params.store = store;
+    params.session = session;
+    return std::make_shared<FileBlockStore>(params);
+}

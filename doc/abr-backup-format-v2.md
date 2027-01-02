@@ -9,8 +9,8 @@ Version 1.0, one index and one data file per backup, is described in [abr-backup
 It stays readable for good, and a repository can hold backups of both versions.
 
 The library has the blocks, the store description, the index and the block stores on files and on S3 of version 2,
-with tests that pin their layouts.
-It does not store or restore backups in this version yet: this description comes first, and the code follows it.
+with tests that pin their layouts, and reads backups of this version.
+It does not write them yet: this description comes first, and the code follows it.
 
 ## Contents
 
@@ -96,7 +96,8 @@ This is the layout a backup server uses:
   In a store, the block folders `00` to `ff` are the only names without one.
 - **Listing.** A backup is listed when its `.abri` exists, as in version 1.
   A recursive listing does not enter a folder named `.blocks`, so it never walks a store.
-  On S3 it therefore goes folder by folder: a listing of a whole prefix would return every block.
+  On S3, where a listing returns the keys of a whole prefix in their order, it goes on behind such a folder as soon as
+  it meets one: the keys of `.blocks/` all come before `.blocks0`, so a store costs one more request, whatever its size.
 - **No overwrite.** Creating a backup fails if its index exists.
   A stored block is never replaced by other content.
 - **Delete.** Deleting a backup removes `.abri` and `.abrm`.
@@ -629,6 +630,8 @@ A held block can be hidden, since a delete marker deletes no version, and is pur
 - [src/block_store.h](../src/block_store.h), [src/file_block_store.cpp](../src/file_block_store.cpp),
   [src/s3_block_store.cpp](../src/s3_block_store.cpp): a block store as a backup and a restore see it, and the
   stores in a file repository and in an S3 bucket
+- [src/block_restore.cpp](../src/block_restore.cpp): the reader of a backup, which the chain reader works with as it
+  does with one of version 1
 - [src/block_crypto.cpp](../src/block_crypto.cpp): the OpenSSL calls behind them
 - [test/unit/test_block_format.cpp](../test/unit/test_block_format.cpp): tests that pin the binary layouts
 - [test/unit/test_block_codec.cpp](../test/unit/test_block_codec.cpp),
