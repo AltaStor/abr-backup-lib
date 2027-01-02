@@ -9,8 +9,9 @@ Version 1.0, one index and one data file per backup, is described in [abr-backup
 It stays readable for good, and a repository can hold backups of both versions.
 
 The library has the blocks, the store description, the index and the block stores on files and on S3 of version 2,
-with tests that pin their layouts, and reads backups of this version.
-It does not write them yet: this description comes first, and the code follows it.
+with tests that pin their layouts, and writes and reads backups of this version.
+It does not yet remove blocks, hold them under Object Lock, make a merged full or fall back to an older version of a
+block: this description comes first, and the code follows it.
 
 ## Contents
 
@@ -483,6 +484,12 @@ A caller records it with the job, and has a later restore, copy or check compare
    - If the chain has the same name at the same place, nothing is to do: an incremental leaves the record out, and a
      full takes it as it is.
    - Otherwise the block is stored, unless the store holds the name already, as the two sections below describe.
+
+   A full backup may be given the backup before it as well.
+   Blocks that are the same at the same place are then known to be stored without a question to the storage, and the
+   full names no parent all the same.
+   Data comes in the order of the disk.
+   What does not come holds zeros in a full backup; an incremental is given whole blocks.
 4. Write the index last, see [Commit](#commit).
 
 A backup that fails leaves the blocks it stored.
@@ -533,18 +540,27 @@ A name that exists is not written again, and not replaced.
   content: a store on the file backend holds only blocks that its owner has checked.
 - A writer that owns the store writes into it directly.
 
-A block is not flushed on its own.
-The storage is flushed before the index is renamed into place.
+**A block gets its name in the store only once it is on stable storage.**
+A later backup relies on a name in the store without a look at the block, and after a crash a file that was renamed and
+not flushed can be empty under its new name.
+A flush for each block would take too long, so a writer keeps a batch of blocks under their temporary names, flushes the
+storage once, and gives them their names then.
+Whoever moves the blocks of a session into the store does the same: check, flush, rename.
+A writer that is killed leaves files that end in `.tmp`.
+They are no blocks, and whoever removes unused blocks removes them once they are old.
+
+The blocks of a session get their names at once, since the owner of the store looks at each of them.
 
 ### Commit
 
 A backup becomes visible atomically, through its index:
 
-1. Read `.counter` when the run starts and again once every block is stored.
+1. Flush the blocks, on the file backend, so that they are there before the index that names them.
+2. Read `.counter` when the run starts and again once every block is stored.
    If it was raised in between, ask the store again for every block that was reused without a write, and fail the
    backup if one is gone.
-2. Sort the records, pack them, fill in the header, the MAC and the checksums.
-3. Write the whole index in one piece.
+3. Sort the records, pack them, fill in the header, the MAC and the checksums.
+4. Write the whole index in one piece.
    On S3 this is a single `PutObject` with `If-None-Match: *`.
    On the file backend the index is written as `<name>.abri.tmp`, flushed, renamed to `<name>.abri`, and its folder is
    flushed, as in version 1.
@@ -632,6 +648,8 @@ A held block can be hidden, since a delete marker deletes no version, and is pur
   stores in a file repository and in an S3 bucket
 - [src/block_restore.cpp](../src/block_restore.cpp): the reader of a backup, which the chain reader works with as it
   does with one of version 1
+- [src/block_backup.cpp](../src/block_backup.cpp): the writer, which stores blocks on several threads
+- [src/open_store.cpp](../src/open_store.cpp): a store with its keys, derived once for a whole run
 - [src/block_crypto.cpp](../src/block_crypto.cpp): the OpenSSL calls behind them
 - [test/unit/test_block_format.cpp](../test/unit/test_block_format.cpp): tests that pin the binary layouts
 - [test/unit/test_block_codec.cpp](../test/unit/test_block_codec.cpp),

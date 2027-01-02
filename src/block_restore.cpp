@@ -10,8 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
-
-#include <openssl/crypto.h>
+#include <mutex>
 
 namespace
 {
@@ -19,11 +18,15 @@ namespace
     // incremental, so that one request opens it.
     const size_t kFirstPiece = 1024 * 1024;
     const size_t kPiece = 4 * 1024 * 1024;
-}
 
-Abr::BlockRestore::~BlockRestore()
-{
-    OPENSSL_cleanse(&m_keys, sizeof(m_keys));
+    // Blocks are read on several threads, and many may fail at the same time. Each message is written at once, so that
+    // none is torn apart by another.
+    void tell(const std::string &message)
+    {
+        static std::mutex lock;
+        std::lock_guard<std::mutex> oneAtATime(lock);
+        std::cerr << message + "\n" << std::flush;
+    }
 }
 
 bool Abr::BlockRestore::readStart(std::vector<uint8_t> &start, std::string &error)
@@ -31,7 +34,7 @@ bool Abr::BlockRestore::readStart(std::vector<uint8_t> &start, std::string &erro
     const std::string file = join_backup_path(m_path, m_name) + INDEX_FILE_EXT;
     size_t got = 0;
     bool found = false;
-    if (!m_io->readPiece(file, 0, start.size(), start.data(), got, found, error)) {
+    if (!m_io.readPiece(file, 0, start.size(), start.data(), got, found, error)) {
         return false;
     }
     if (!found) {
@@ -95,37 +98,16 @@ bool Abr::BlockRestore::readInfo(const std::string &path, const std::string &nam
 
 bool Abr::BlockRestore::openStore(const std::string &key, std::string &error)
 {
-    m_store = m_io->openBlockStore(m_info.store, "");
-
-    StoreDescription description;
-    StoreInfo store;
-    if (!readStoreInfo(*m_store, m_info.store, description, store, error)) {
+    m_store = m_stores.open(m_io, m_info.store, key, error);
+    if (!m_store) {
         return false;
     }
+    const StoreInfo &store = m_store->info;
     if (memcmp(store.idBytes, m_index.storeId, sizeof(m_index.storeId)) != 0 || store.blockSize != m_index.blockSize
         || store.nameAlgorithm != m_index.nameAlgorithm || store.encrypted != m_index.encrypted) {
         error = "the block store '" + m_info.store + "' is not the one the index was written for";
         return false;
     }
-
-    m_keyCheck = KeyCheck::NOT_CHECKED;
-    if (!store.encrypted) {
-        m_codec = std::make_unique<BlockCodec>(store.blockSize);
-        return true;
-    }
-
-    if (!key.empty()) {
-        uint8_t storeKey[32] = {};
-        const bool opened = openStoreKey(description, key, storeKey, m_keyCheck, error)
-            && (m_keyCheck != KeyCheck::MATCHES || m_keys.derive(storeKey, store.idBytes));
-        OPENSSL_cleanse(storeKey, sizeof(storeKey));
-        if (!opened) {
-            error = error.empty() ? "failed to derive the keys of the block store" : error;
-            return false;
-        }
-    }
-    // Without the right key the codec has no keys either. It can still tell what a block says in its header.
-    m_codec = std::make_unique<BlockCodec>(store.blockSize, m_keys);
     return true;
 }
 
@@ -135,7 +117,7 @@ bool Abr::BlockRestore::readRecords(const std::vector<uint8_t> &start, std::stri
 
     // The MAC of the index is checked where the caller has the key of the store
     IndexScanner scanner;
-    if (!scanner.begin(start.data(), m_keyCheck == KeyCheck::MATCHES ? m_keys.index : nullptr, error)) {
+    if (!scanner.begin(start.data(), m_index.encrypted && m_store->hasKeys() ? m_store->keys.index : nullptr, error)) {
         return false;
     }
 
@@ -148,7 +130,7 @@ bool Abr::BlockRestore::readRecords(const std::vector<uint8_t> &start, std::stri
         uint8_t last;
         size_t got = 0;
         bool found = false;
-        if (!m_io->readPiece(file, end - 1, 1, &last, got, found, error)) {
+        if (!m_io.readPiece(file, end - 1, 1, &last, got, found, error)) {
             return false;
         }
         if (!found || got != 1) {
@@ -168,7 +150,7 @@ bool Abr::BlockRestore::readRecords(const std::vector<uint8_t> &start, std::stri
         piece.resize(static_cast<size_t>(std::min<uint64_t>(kPiece, end - at)));
         size_t got = 0;
         bool found = false;
-        if (!m_io->readPiece(file, at, piece.size(), piece.data(), got, found, error)) {
+        if (!m_io.readPiece(file, at, piece.size(), piece.data(), got, found, error)) {
             return false;
         }
         if (!found || got != piece.size()) {
@@ -226,7 +208,7 @@ bool Abr::BlockRestore::loadBlock(uint32_t rangeIndex, void *content, std::strin
 
     std::vector<uint8_t> object;
     bool found = false;
-    if (!m_store->get(name, m_codec->maxObjectSize(), object, found, error)) {
+    if (!m_store->blocks->get(name, m_store->codec->maxObjectSize(), object, found, error)) {
         return false;
     }
     if (!found) {
@@ -236,11 +218,11 @@ bool Abr::BlockRestore::loadBlock(uint32_t rangeIndex, void *content, std::strin
 
     if (checksNeedKey()) {
         BlockObjectInfo info;
-        return m_codec->inspect(object.data(), object.size(), info, error);
+        return m_store->codec->inspect(object.data(), object.size(), info, error);
     }
 
     uint32_t length = 0;
-    if (!m_codec->decode(name, object.data(), object.size(), content, length, error)) {
+    if (!m_store->codec->decode(name, object.data(), object.size(), content, length, error)) {
         return false;
     }
     if (length != blockLength(m_index.imageSize, m_index.blockSize, record.number())) {
@@ -255,22 +237,21 @@ void Abr::BlockRestore::report(uint32_t rangeIndex, const std::string &error) co
     const BlockRecord &record = m_records[rangeIndex];
     BlockName name;
     std::copy(std::begin(record.name), std::end(record.name), name.begin());
-    std::cerr << "Error: block " << record.number() << " of '" << join_backup_path(m_path, m_name) << "', stored as "
-              << blockNameText(name) << ": " << error << std::endl;
+    tell("Error: block " + std::to_string(record.number()) + " of '" + join_backup_path(m_path, m_name)
+         + "', stored as " + blockNameText(name) + ": " + error);
 }
 
 bool Abr::BlockRestore::loadDataRange(uint32_t rangeIndex, void *pDataBuf, uint32_t length, uint32_t offset)
 {
     if (rangeIndex >= m_records.size()) {
-        std::cerr << "Error: '" << join_backup_path(m_path, m_name) << "' has no data range " << rangeIndex
-                  << std::endl;
+        tell("Error: '" + join_backup_path(m_path, m_name) + "' has no data range " + std::to_string(rangeIndex));
         return false;
     }
     const BlockRecord &record = m_records[rangeIndex];
     const uint32_t whole = blockLength(m_index.imageSize, m_index.blockSize, record.number());
     if (offset > whole || length > whole - offset) {
-        std::cerr << "Error: " << length << " bytes at " << offset << " do not lie in a block of " << whole << " bytes"
-                  << std::endl;
+        tell("Error: " + std::to_string(length) + " bytes at " + std::to_string(offset)
+             + " do not lie in a block of " + std::to_string(whole) + " bytes");
         return false;
     }
     if (record.zeros()) {
@@ -278,7 +259,7 @@ bool Abr::BlockRestore::loadDataRange(uint32_t rangeIndex, void *pDataBuf, uint3
         return true;
     }
     if (checksNeedKey()) {
-        report(rangeIndex, m_keyCheck == KeyCheck::DOES_NOT_MATCH
+        report(rangeIndex, keyCheck() == KeyCheck::DOES_NOT_MATCH
                                ? "the key is not the one of the block store"
                                : "the block store is encrypted, and no key was given");
         return false;
@@ -340,8 +321,6 @@ bool Abr::BlockRestore::close()
     m_records.clear();
     m_records.shrink_to_fit();
     m_store.reset();
-    m_codec.reset();
-    OPENSSL_cleanse(&m_keys, sizeof(m_keys));
     return true;
 }
 

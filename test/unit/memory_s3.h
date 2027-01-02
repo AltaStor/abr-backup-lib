@@ -25,6 +25,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -150,8 +151,10 @@ namespace ut
             return object == m_objects.end() ? 0 : object->second.size();
         }
 
+        // Requests may come from several threads, and are answered one after the other
         std::shared_ptr<Aws::Http::HttpResponse> answer(const std::shared_ptr<Request> &request)
         {
+            std::lock_guard<std::mutex> lock(m_lock);
             using Aws::Http::HttpMethod;
             using Aws::Http::HttpResponseCode;
 
@@ -514,6 +517,7 @@ namespace ut
             response.SetResponseCode(Aws::Http::HttpResponseCode::NO_CONTENT);
         }
 
+        std::mutex m_lock;
         std::map<std::string, std::vector<Version>> m_objects;
         std::map<std::string, Upload> m_uploads; // by key
         std::map<std::string, int> m_refusals;

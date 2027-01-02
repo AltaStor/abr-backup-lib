@@ -45,6 +45,7 @@
 
 #include "crc32c/crc32c.h"
 
+#include "block_backup.h"
 #include "block_restore.h"
 #include "s3_block_store.h"
 #include "s3_util.h"
@@ -384,6 +385,8 @@ bool Abr::S3BackupManager::initialize(const Abr::BackupManagerParams& params)
     }
 
     m_folder = params.m_folder;
+    m_io = std::make_unique<S3RepositoryIo>(*this);
+    m_stores = std::make_unique<OpenStores>();
 
     if (!ensureBucket()) {
         return false;
@@ -891,6 +894,21 @@ bool Abr::S3BackupManager::listBackups(const std::string &path, std::vector<std:
 bool Abr::S3BackupManager::createBackup(const std::string &path, const std::string &name,
     const BackupInfo& info, std::shared_ptr<IBackup> &pBackup, const std::string encryptionKey)
 {
+    if (info.formatVersion == INDEX_FILE_VERSION_2) {
+        // Blocks are shared, so a hold has to cover the stored blocks a backup relies on as well as its new ones.
+        // Until that is done, a backup that asks for one is refused and not left with a part of it.
+        if (info.m_immutabilityMode != ImmutabilityMode::NONE) {
+            std::cerr << "Error: a backup of format version 2 cannot be held immutable yet" << std::endl;
+            return false;
+        }
+        auto blocks = std::make_shared<BlockBackup>(shared_from_this(), *m_io, *m_stores);
+        if (!blocks->create(path, name, info, encryptionKey)) {
+            return false;
+        }
+        pBackup = blocks;
+        return true;
+    }
+
     ObjectLockRetention retention;
     std::string reason;
 
@@ -921,7 +939,7 @@ bool Abr::S3BackupManager::openBackup(const std::string &path, const std::string
 
     if (!backup->open(path, name, decryptionKey)) {
         if (backup->isVersion2()) {
-            blocks = std::make_shared<BlockRestore>(self, std::make_shared<S3RepositoryIo>(*this));
+            blocks = std::make_shared<BlockRestore>(self, *m_io, *m_stores);
         }
         if (!blocks || !blocks->open(path, name, decryptionKey)) {
             std::cerr << "Failed to open backup " << name << " in " << path << std::endl;
@@ -957,7 +975,7 @@ bool Abr::S3BackupManager::readBackupInfo(const std::string &path, const std::st
     if (backup.readInfo(path, name)) {
         info = backup.getInfo();
     } else {
-        BlockRestore blocks(shared_from_this(), std::make_shared<S3RepositoryIo>(*this));
+        BlockRestore blocks(shared_from_this(), *m_io, *m_stores);
         if (!backup.isVersion2() || !blocks.readInfo(path, name)) {
             return false;
         }

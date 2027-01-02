@@ -86,7 +86,14 @@ namespace Abr
 
         std::string store; // folder of the block store
 
-        std::string parent; // path and name of the backup that an incremental builds on
+        // Path and name of the backup that an incremental builds on. A full backup may be given one as well: blocks
+        // that did not change since are then known to be stored, and the full still stands on its own.
+        std::string parent;
+
+        // A writer that shares the repository leaves its new blocks in the folder .blocks beside the index, for
+        // the owner of the store to check and move in. Without it the writer puts them into the store.
+        // Storage in which every writer writes into the store, as S3 does, takes no notice of it.
+        bool blocksBesideIndex;
     };
 
     // What comparing the data file with the index found out, without a read of the file
@@ -198,7 +205,7 @@ namespace Abr
     {
         uint32_t m_size; // size of the structure, used for versioning and validation
 
-        bool m_createFolderIfMissing;
+        bool m_createFolderIfMissing = false;
 
         std::string m_folder; // folder path or bucket name
 

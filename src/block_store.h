@@ -72,6 +72,9 @@ namespace Abr
             return false;
         }
 
+        // Makes every block that was put so far last through a crash. Until then another writer may not see them yet.
+        virtual bool flush(std::string &) { return true; }
+
         // Reads the object of a name. found is false for a name that is not stored, which is no failure.
         // An object longer than maxLength is no block of the store and fails the call.
         virtual bool get(const BlockName &name, size_t maxLength, std::vector<uint8_t> &object, bool &found,

@@ -12,6 +12,7 @@
 #include "abr_backup.h"
 #include "block_codec.h"
 #include "index2.h"
+#include "open_store.h"
 #include "repository_io.h"
 
 namespace Abr
@@ -23,13 +24,14 @@ namespace Abr
     class BlockRestore : public IRestore
     {
     public:
-        // The manager is kept for as long as the backup is open, since the repository works through it
-        BlockRestore(std::shared_ptr<IBackupManager> manager, std::shared_ptr<IRepositoryIo> io)
+        // The manager is kept for as long as the backup is open, since the repository and the stores are its own
+        BlockRestore(std::shared_ptr<IBackupManager> manager, IRepositoryIo &io, OpenStores &stores)
             : m_manager(std::move(manager))
-            , m_io(std::move(io))
+            , m_io(io)
+            , m_stores(stores)
         {}
 
-        virtual ~BlockRestore();
+        virtual ~BlockRestore() = default;
 
         bool open(const std::string &path, const std::string &name, const std::string &key);
 
@@ -53,9 +55,9 @@ namespace Abr
 
         DataFileCheck checkDataFile(std::string &reason) override;
 
-        KeyCheck keyCheck() override { return m_keyCheck; }
+        KeyCheck keyCheck() override { return m_store ? m_store->keyCheck : KeyCheck::NOT_CHECKED; }
 
-        bool checksNeedKey() override { return m_index.encrypted && m_keyCheck != KeyCheck::MATCHES; }
+        bool checksNeedKey() override { return m_store && !m_store->hasKeys(); }
 
         bool buildsOn(IRestore &parent, std::string &reason) override;
 
@@ -85,7 +87,8 @@ namespace Abr
         void report(uint32_t rangeIndex, const std::string &error) const;
 
         std::shared_ptr<IBackupManager> m_manager;
-        std::shared_ptr<IRepositoryIo> m_io;
+        IRepositoryIo &m_io;
+        OpenStores &m_stores;
 
         std::string m_path;
         std::string m_name;
@@ -94,9 +97,6 @@ namespace Abr
         Index2Info m_index;
         std::vector<BlockRecord> m_records;
 
-        std::shared_ptr<IBlockStore> m_store;
-        std::unique_ptr<BlockCodec> m_codec;
-        StoreKeys m_keys = {};
-        KeyCheck m_keyCheck = KeyCheck::NOT_CHECKED;
+        std::shared_ptr<const OpenStore> m_store;
     };
 }

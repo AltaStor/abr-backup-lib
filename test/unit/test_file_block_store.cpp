@@ -74,6 +74,7 @@ namespace
             BlockWrite written = BlockWrite::WRITTEN;
             std::string error;
             EXPECT_TRUE(store.put(name, object.data(), object.size(), written, error)) << error;
+            EXPECT_TRUE(store.flush(error)) << error;
             return written;
         }
 
@@ -405,7 +406,7 @@ TEST_F(FileBlockStoreTest, ManyWritersOfOneBlockLeaveOneBlockAndNothingElse)
             FileBlockStore store({repository(), m_storePath, ""});
             BlockWrite written = BlockWrite::WRITTEN;
             std::string error;
-            if (store.put(name, object.data(), object.size(), written, error)) {
+            if (store.put(name, object.data(), object.size(), written, error) && store.flush(error)) {
                 ++(written == BlockWrite::WRITTEN ? wrote : found);
             }
         });
@@ -414,8 +415,9 @@ TEST_F(FileBlockStoreTest, ManyWritersOfOneBlockLeaveOneBlockAndNothingElse)
         thread.join();
     }
 
-    EXPECT_EQ(wrote.load(), 1);
-    EXPECT_EQ(found.load(), 7);
+    // Writers at the same moment do not see each other's blocks, and only the first one gives its block the name
+    EXPECT_GE(wrote.load(), 1);
+    EXPECT_EQ(wrote.load() + found.load(), 8);
     EXPECT_EQ(fileBytes(storeFolder() / Abr::blockPath(name)), object);
     EXPECT_EQ(filesBelow(storeFolder()), (std::vector<std::string>{".store.abrs", Abr::blockPath(name)}));
 }
@@ -444,9 +446,52 @@ TEST_F(FileBlockStoreTest, ThreadsOfOneStoreWriteDifferentBlocksAtATime)
         each.join();
     }
 
+    std::string error;
+    EXPECT_TRUE(store.flush(error)) << error;
     EXPECT_EQ(failed.load(), 0);
     EXPECT_EQ(filesBelow(storeFolder()).size(), 401u);
     EXPECT_EQ(get(store, nameOf(1000 + 7 * 100 + 49)), bt::noise(300, 1000 + 7 * 100 + 49));
+}
+
+TEST_F(FileBlockStoreTest, ABlockGetsItsNameOnlyOnceItWasFlushed)
+{
+    // After a crash a file that was not flushed can be empty under its name, and a later backup would rely on it
+    FileBlockStore store = owner();
+    FileBlockStore another = owner();
+    const BlockName name = nameOf(16);
+    const Bytes object = bt::noise(5000, 161);
+    BlockWrite written;
+    std::string error;
+    ASSERT_TRUE(store.put(name, object.data(), object.size(), written, error)) << error;
+    EXPECT_EQ(written, BlockWrite::WRITTEN);
+
+    EXPECT_FALSE(fs::exists(storeFolder() / Abr::blockPath(name)));
+    EXPECT_FALSE(ask(another, name).stored);
+
+    // Its own writer knows it all the same
+    EXPECT_TRUE(ask(store, name).stored);
+    EXPECT_EQ(ask(store, name).size, object.size());
+    EXPECT_EQ(get(store, name), object);
+    ASSERT_TRUE(store.put(name, object.data(), object.size(), written, error)) << error;
+    EXPECT_EQ(written, BlockWrite::ALREADY_STORED);
+
+    ASSERT_TRUE(store.flush(error)) << error;
+    EXPECT_EQ(fileBytes(storeFolder() / Abr::blockPath(name)), object);
+    EXPECT_TRUE(ask(another, name).stored);
+    EXPECT_EQ(filesBelow(storeFolder()).size(), 2u);
+}
+
+TEST_F(FileBlockStoreTest, AWriterThatGoesAwayBeforeAFlushLeavesNothing)
+{
+    {
+        FileBlockStore store = owner();
+        const Bytes object = bt::noise(100, 171);
+        BlockWrite written;
+        std::string error;
+        ASSERT_TRUE(store.put(nameOf(17), object.data(), object.size(), written, error)) << error;
+        EXPECT_EQ(filesBelow(storeFolder()).size(), 2u);
+    }
+    EXPECT_EQ(filesBelow(storeFolder()), std::vector<std::string>{".store.abrs"});
 }
 
 TEST_F(FileBlockStoreTest, AStoreOrASessionOutsideOfTheRepositoryServesNothing)

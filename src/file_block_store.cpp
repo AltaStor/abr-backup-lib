@@ -251,6 +251,97 @@ Abr::FileBlockStore::FileBlockStore(const FileBlockStoreParams &params)
     }
 }
 
+Abr::FileBlockStore::~FileBlockStore()
+{
+    std::error_code ec;
+    for (const auto &each : m_pending) {
+        fs::remove(each.second.written, ec);
+    }
+#ifndef _WIN32
+    if (m_syncFd >= 0) {
+        ::close(m_syncFd);
+    }
+#endif
+}
+
+bool Abr::FileBlockStore::syncStorage(const std::vector<Pending> &blocks, std::string &error)
+{
+#ifdef __linux__
+    if (::syncfs(m_syncFd) == 0) {
+        return true;
+    }
+    if (errno != ENOSYS) {
+        error = "flushing the storage of '" + m_store.string() + "' failed: " + errnoText(errno);
+        return false;
+    }
+#endif
+    for (const Pending &block : blocks) {
+        std::string problem;
+        if (!FileUtil::flushFile(block.written.string(), problem)) {
+            error = "flushing '" + block.written.string() + "' failed: " + problem;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Abr::FileBlockStore::settle(std::string &error)
+{
+    std::lock_guard<std::mutex> oneAtATime(m_settleLock);
+
+    std::vector<std::pair<BlockName, Pending>> batch;
+    std::vector<Pending> files;
+    {
+        std::lock_guard<std::mutex> lock(m_pendingLock);
+        batch.assign(m_pending.begin(), m_pending.end());
+    }
+    if (batch.empty()) {
+        return true;
+    }
+    for (const auto &each : batch) {
+        files.push_back(each.second);
+    }
+    if (!syncStorage(files, error)) {
+        return false;
+    }
+
+    for (const auto &each : batch) {
+        const fs::path place = placesOf(each.first)[0];
+        bool inPlace = false;
+        std::string problem;
+        FileUtil::putInPlace(each.second.written.string(), place.string(), inPlace, problem, false);
+        if (!inPlace) {
+            // Another writer stored the block in the meantime, and its block is as good as this one
+            std::error_code ec;
+            const bool taken = fs::exists(place, ec);
+            if (!taken) {
+                error = "failed to give the block '" + place.string() + "' its name: " + problem;
+                return false;
+            }
+            fs::remove(each.second.written, ec);
+        }
+        std::lock_guard<std::mutex> lock(m_pendingLock);
+        m_pendingBytes -= each.second.size;
+        m_pending.erase(each.first);
+    }
+    return true;
+}
+
+bool Abr::FileBlockStore::flush(std::string &error)
+{
+    if (!m_problem.empty()) {
+        error = m_problem;
+        return false;
+    }
+#ifndef _WIN32
+    if (m_syncFd < 0) {
+        return true; // nothing was written
+    }
+#endif
+    // Once for the blocks, and once more for the names they got
+    return settle(error) && syncStorage({}, error);
+}
+
 std::vector<fs::path> Abr::FileBlockStore::placesOf(const BlockName &name) const
 {
     const std::string text = blockNameText(name);
@@ -340,6 +431,15 @@ bool Abr::FileBlockStore::ask(const BlockName &name, BlockState &state, std::str
         error = m_problem;
         return false;
     }
+    {
+        std::lock_guard<std::mutex> lock(m_pendingLock);
+        const auto waiting = m_pending.find(name);
+        if (waiting != m_pending.end()) {
+            state.stored = true;
+            state.size = waiting->second.size;
+            return true;
+        }
+    }
     for (const fs::path &place : placesOf(name)) {
         std::error_code ec;
         const uintmax_t size = fs::file_size(place, ec);
@@ -366,7 +466,34 @@ bool Abr::FileBlockStore::put(const BlockName &name, const void *object, size_t 
 
     // A writer that owns the store writes into it. Another one leaves its blocks beside its index, for the owner.
     const std::vector<fs::path> places = placesOf(name);
-    const fs::path place = m_sessionBlocks.empty() ? places[0] : places[1];
+    const bool owner = m_sessionBlocks.empty();
+    const fs::path place = owner ? places[0] : places[1];
+
+    if (owner) {
+        BlockState state;
+        if (!ask(name, state, error)) {
+            return false;
+        }
+        if (state.stored) {
+            written = BlockWrite::ALREADY_STORED;
+            return true;
+        }
+    }
+#ifndef _WIN32
+    {
+        std::lock_guard<std::mutex> lock(m_foldersLock);
+        if (m_syncFd < 0) {
+            const fs::path base = owner ? m_store : m_sessionBlocks.parent_path();
+            std::error_code ec;
+            FileUtil::createProtectedDirectories(base, ec);
+            m_syncFd = ::open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (m_syncFd < 0) {
+                error = "failed to open the folder '" + base.string() + "': " + errnoText(errno);
+                return false;
+            }
+        }
+    }
+#endif
     const fs::path folder = place.parent_path();
     const fs::path unfinished = folder / (place.filename().string() + "." + uniqueTag() + UNFINISHED_EXT);
 
@@ -389,8 +516,25 @@ bool Abr::FileBlockStore::put(const BlockName &name, const void *object, size_t 
         return false;
     }
 
-    // The block gets its name only now that it is whole, and only if the name is free.
-    // It is not flushed: the storage is flushed once, before the index of the backup is committed.
+    if (owner) {
+        // The block waits for its name until it is on stable storage, together with others
+        bool enough = false;
+        {
+            std::lock_guard<std::mutex> lock(m_pendingLock);
+            if (!m_pending.emplace(name, Pending{unfinished, length}).second) {
+                std::error_code ec;
+                fs::remove(unfinished, ec);
+                written = BlockWrite::ALREADY_STORED;
+                return true;
+            }
+            m_pendingBytes += length;
+            enough = m_pendingBytes >= BATCH_BYTES || m_pending.size() >= BATCH_BLOCKS;
+        }
+        written = BlockWrite::WRITTEN;
+        return !enough || settle(error);
+    }
+
+    // The block of a session gets its name now that it is whole, and only if the name is free
     bool inPlace = false;
     FileUtil::putInPlace(unfinished.string(), place.string(), inPlace, problem, false);
     if (inPlace) {
@@ -417,7 +561,16 @@ bool Abr::FileBlockStore::get(const BlockName &name, size_t maxLength, std::vect
         error = m_problem;
         return false;
     }
-    for (const fs::path &place : placesOf(name)) {
+    std::vector<fs::path> places = placesOf(name);
+    {
+        // A block that waits for its name is read where it is. It may get the name meanwhile, and is found there then.
+        std::lock_guard<std::mutex> lock(m_pendingLock);
+        const auto waiting = m_pending.find(name);
+        if (waiting != m_pending.end()) {
+            places.insert(places.begin(), waiting->second.written);
+        }
+    }
+    for (const fs::path &place : places) {
         std::string problem;
         if (!readWholeFile(place, maxLength, object, found, problem)) {
             error = "failed to read the block '" + place.string() + "': " + problem;

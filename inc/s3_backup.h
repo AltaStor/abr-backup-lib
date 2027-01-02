@@ -18,6 +18,9 @@
 
 namespace Abr
 {
+    class IRepositoryIo;
+    class OpenStores;
+
     //
     // RAII wrapper for the AWS SDK global lifecycle.
     //
@@ -290,5 +293,9 @@ namespace Abr
         std::unique_ptr<RequestRetry> m_retry;
 
         S3BackupManagerParams m_params;
+
+        // What backups of format version 2 are read and written with
+        std::unique_ptr<IRepositoryIo> m_io;
+        std::unique_ptr<OpenStores> m_stores;
     };
 }

@@ -9,10 +9,13 @@
 
 namespace Abr
 {
+    class IRepositoryIo;
+    class OpenStores;
+
     class FileBackupManager : public IBackupManager, public std::enable_shared_from_this<FileBackupManager>
     {
     public:
-        FileBackupManager() = default;
+        FileBackupManager();
 
         ~FileBackupManager() override;
 
@@ -39,6 +42,11 @@ namespace Abr
         bool readBackupInfo(const std::string &path, const std::string &name, BackupInfo &info) override;
 
         bool readIndexDigest(const std::string &path, const std::string &name, std::string &digest) override;
+
+    private:
+        // What backups of format version 2 are read and written with
+        std::unique_ptr<IRepositoryIo> m_io;
+        std::unique_ptr<OpenStores> m_stores;
     };
 
 }

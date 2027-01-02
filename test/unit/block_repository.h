@@ -160,6 +160,7 @@ namespace bt
             EXPECT_TRUE(codec->name(content.data(), length, name));
             EXPECT_TRUE(codec->encode(name, content.data(), length, level, object, error)) << error;
             EXPECT_TRUE(blocks->put(name, object.data(), object.size(), written, error)) << error;
+            EXPECT_TRUE(blocks->flush(error)) << error;
             std::copy(name.begin(), name.end(), record.name);
             return record;
         }

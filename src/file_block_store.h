@@ -6,6 +6,7 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -41,12 +42,21 @@ namespace Abr
     // One file per block, in the two folder levels of the store.
     // A block is written under a temporary name and gets its own name once it is whole, so a name never stands for
     // a part of a block, and a block that is stored is never replaced.
-    // Blocks are not flushed one by one: whoever ends the backup flushes the storage before the index is committed.
+    //
+    // A later backup relies on a name in the store without a look at the block. After a crash, though, a file that
+    // was not flushed can be empty under the name it was given. So a writer of the store gives its blocks their names
+    // only once they are on stable storage: a batch of blocks at a time, since a flush for each would take too long.
+    // The blocks of a session get their names at once, as the owner of the store looks at each of them.
     //
     class FileBlockStore : public IBlockStore
     {
     public:
         explicit FileBlockStore(const FileBlockStoreParams &params);
+
+        // Removes what was put and not flushed
+        ~FileBlockStore() override;
+
+        bool flush(std::string &error) override;
 
         bool readDescription(StoreDescription &description, std::string &error) override;
 
@@ -79,6 +89,29 @@ namespace Abr
 
         std::mutex m_foldersLock;
         std::set<std::filesystem::path> m_folders;
+
+        // A block that is written and has not got its name yet
+        struct Pending
+        {
+            std::filesystem::path written;
+            uint64_t size = 0;
+        };
+
+        // Flushes the blocks that wait for their names and gives them out
+        bool settle(std::string &error);
+
+        // Has the storage write everything it was given to the disks
+        bool syncStorage(const std::vector<Pending> &blocks, std::string &error);
+
+        // Blocks wait for a flush until they take this much
+        static constexpr uint64_t BATCH_BYTES = 256ull << 20;
+        static constexpr size_t BATCH_BLOCKS = 8192;
+
+        std::mutex m_pendingLock;
+        std::map<BlockName, Pending> m_pending;
+        uint64_t m_pendingBytes = 0;
+        std::mutex m_settleLock; // one batch at a time
+        int m_syncFd = -1;       // opened before the first block, so that no write error since then is missed
     };
 
     //

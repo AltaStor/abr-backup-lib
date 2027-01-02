@@ -34,6 +34,7 @@ namespace fs = std::filesystem;
 #include "file_backup.h"
 #include "abr_backup_format.h"
 #include "backup_core.h"
+#include "block_backup.h"
 #include "block_restore.h"
 #include "file_block_store.h"
 #include "file_util.h"
@@ -389,6 +390,8 @@ namespace Abr::FileUtil
 
 using namespace Abr::FileUtil;
 
+Abr::FileBackupManager::FileBackupManager() = default;
+
 Abr::FileBackupManager::~FileBackupManager()
 {
 }
@@ -460,7 +463,9 @@ bool Abr::FileBackupManager::initialize(const Abr::BackupManagerParams& params)
     }
 
     m_folder = params.m_folder;
-    
+    m_io = std::make_unique<FileRepositoryIo>(m_folder);
+    m_stores = std::make_unique<OpenStores>();
+
     return true;
 }
 
@@ -497,6 +502,14 @@ bool Abr::FileBackupManager::createBackup(const std::string &path, const std::st
     const BackupInfo& info, std::shared_ptr<IBackup> &pBackup, const std::string encryptionKey)
 {
     std::shared_ptr<FileBackupManager> self = shared_from_this();
+    if (info.formatVersion == INDEX_FILE_VERSION_2) {
+        auto blocks = std::make_shared<BlockBackup>(self, *m_io, *m_stores);
+        if (!blocks->create(path, name, info, encryptionKey)) {
+            return false;
+        }
+        pBackup = blocks;
+        return true;
+    }
     auto backup = std::make_shared<FileBackup>(self);
 
     if (!backup->create(path, name, info, encryptionKey)) {
@@ -517,7 +530,7 @@ bool Abr::FileBackupManager::openBackup(const std::string &path, const std::stri
 
     if (!backup->open(path, name, decryptionKey)) {
         if (backup->isVersion2()) {
-            auto blocks = std::make_shared<BlockRestore>(self, std::make_shared<FileRepositoryIo>(getFolder()));
+            auto blocks = std::make_shared<BlockRestore>(self, *m_io, *m_stores);
             if (blocks->open(path, name, decryptionKey)) {
                 pRestore = blocks;
                 return true;
@@ -537,7 +550,7 @@ bool Abr::FileBackupManager::readBackupInfo(const std::string &path, const std::
     FileRestore backup(shared_from_this());
 
     if (!backup.readInfo(path, name)) {
-        BlockRestore blocks(shared_from_this(), std::make_shared<FileRepositoryIo>(getFolder()));
+        BlockRestore blocks(shared_from_this(), *m_io, *m_stores);
         if (!backup.isVersion2() || !blocks.readInfo(path, name)) {
             return false;
         }
